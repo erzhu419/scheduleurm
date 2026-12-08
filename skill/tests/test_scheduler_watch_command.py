@@ -119,6 +119,29 @@ def test_watch_locked_refuses_existing_live_watcher():
     assert all(call[:2] != ("notify", "watcher_started") for call in calls)
 
 
+def test_watch_locked_ignores_stale_state_whose_pid_was_reused():
+    from skill.scheduler_watcher_state import live_watcher_pid
+
+    calls = []
+    deps, _handlers = _deps(
+        calls,
+        watcher_state_exists=True,
+        watcher_state_text='{"pid": 367}',
+    )
+    deps = WatchCommandDeps(
+        **{
+            **deps.__dict__,
+            "live_watcher_pid": live_watcher_pid,
+            "is_watcher_pid": lambda _pid: False,
+        }
+    )
+
+    cmd_watch_locked(_args(), deps=deps)
+
+    assert any(call[0] == "watcher_write" and call[1]["pid"] == 321 for call in calls)
+    assert any(call[:2] == ("notify", "watcher_started") for call in calls)
+
+
 def test_watch_locked_starts_recovers_and_cleans_up_on_shutdown():
     calls = []
     deps, handlers = _deps(calls, recover_count=2)

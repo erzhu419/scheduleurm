@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import os
+import tempfile
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Callable, Optional
 
 try:
@@ -81,6 +84,8 @@ class WindowsBackend:
     def _sched_dir(self, node: str) -> str:
         return (
             (self.deps.node_configs.get(node, {}) or {}).get("windows_scheduleurm_dir")
+            or (str(Path(self.deps.log_dir).parent / "windows")
+                if self.deps.node_configs.get(node, {}).get("host") is None else "")
             or r"F:\.scheduleurm"
         )
 
@@ -97,6 +102,21 @@ class WindowsBackend:
         timeout: int = 20,
     ) -> tuple[bool, str]:
         sched_dir = self._sched_dir(node)
+        if os.name == "nt" and self.deps.node_configs[node].get("host") is None:
+            target = Path(sched_dir) / f"scheduleurm_win_{label}.py"
+            try:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if target.exists() and target.read_text(encoding="utf-8") == text:
+                    return True, str(target)
+                with tempfile.NamedTemporaryFile(
+                    mode="w", encoding="utf-8", dir=target.parent, delete=False,
+                ) as output:
+                    output.write(text)
+                    temporary = Path(output.name)
+                temporary.replace(target)
+                return True, str(target)
+            except OSError as exc:
+                return False, str(exc)[:200]
         payload = text.encode("utf-8")
         full_digest = hashlib.sha1(payload).hexdigest()
         digest = full_digest[:12]
@@ -225,7 +245,10 @@ Write-Output 'READY'
         )
 
     def launch(self, task: dict, node_state: Optional[dict] = None) -> tuple[bool, str]:
-        return False, WINDOWS_TASK_DISPATCH_BLOCK_REASON
+        node_info = self.deps.node_configs.get(task.get("node"), {})
+        if os.name != "nt" or node_info.get("host") is not None:
+            return False, WINDOWS_TASK_DISPATCH_BLOCK_REASON
+        return windows_backend_launch(task, node_state=node_state, deps=self._launch_deps())
 
     def kill(self, task: dict, timeout: int = 15) -> tuple[bool, str]:
         node = task.get("node")

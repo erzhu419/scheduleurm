@@ -10,6 +10,8 @@ class HybridBackendDeps:
     local_backend_factory: Callable[[], Any]
     legacy_backend_factory: Callable[[], Any]
     windows_backend_factory: Callable[[], Any]
+    node_is_slurm_lease: Optional[Callable[[str], bool]] = None
+    slurm_lease_backend_factory: Optional[Callable[[], Any]] = None
 
 
 class HybridBackend:
@@ -22,7 +24,8 @@ class HybridBackend:
         self._local = None
         self._legacy = None
         self._windows = None
-        self._cache: dict = {}  # legacy compatibility; new launches use local/windows only
+        self._slurm_lease = None
+        self._cache: dict = {}  # legacy compatibility; new launches use local/windows/slurm_lease
 
     @property
     def deps(self) -> HybridBackendDeps:
@@ -48,15 +51,27 @@ class HybridBackend:
             self._windows = self.deps.windows_backend_factory()
         return self._windows
 
+    @property
+    def slurm_lease_backend(self):
+        if self._slurm_lease is None and self.deps.slurm_lease_backend_factory is not None:
+            self._slurm_lease = self.deps.slurm_lease_backend_factory()
+        return self._slurm_lease
+
     def requires_local_capacity_check(self, node: str, task: Optional[dict] = None,
                                       node_state: Optional[dict] = None) -> bool:
         """All new launches are scheduleurm-managed and must pass local capacity checks."""
         return True
 
+    def _is_slurm_lease_node(self, node: Optional[str]) -> bool:
+        check = self.deps.node_is_slurm_lease
+        return bool(node and check and check(node) and self.slurm_lease_backend is not None)
+
     def _backend_for(self, node: str, task: Optional[dict] = None,
                      node_state: Optional[dict] = None):
         if self.deps.node_is_windows(node):
             return self.windows_backend
+        if self._is_slurm_lease_node(node):
+            return self.slurm_lease_backend
         return self.local_backend
 
     def _backend_for_task(self, task: dict, node_state: Optional[dict] = None):
@@ -66,6 +81,8 @@ class HybridBackend:
             return self.windows_backend
         if task.get("slurm_job_id"):
             return self.legacy_backend
+        if (task.get("lease_id") or self._is_slurm_lease_node(node)) and self.slurm_lease_backend is not None:
+            return self.slurm_lease_backend
         if task.get("remote_pids"):
             return self.local_backend
         if not node:
@@ -91,7 +108,7 @@ class HybridBackend:
         return results
 
     def batch_probe(self, state: dict) -> dict:
-        local_tasks, legacy_tasks, windows_tasks = [], [], []
+        local_tasks, legacy_tasks, windows_tasks, lease_tasks = [], [], [], []
         for task in state.get("tasks", []):
             if task.get("status") != "running":
                 continue
@@ -100,6 +117,8 @@ class HybridBackend:
                 legacy_tasks.append(task)
             elif backend is self.windows_backend:
                 windows_tasks.append(task)
+            elif self.slurm_lease_backend is not None and backend is self.slurm_lease_backend:
+                lease_tasks.append(task)
             else:
                 local_tasks.append(task)
 
@@ -110,4 +129,6 @@ class HybridBackend:
             merged.update(self.legacy_backend.batch_probe({"tasks": legacy_tasks}))
         if windows_tasks:
             merged.update(self.windows_backend.batch_probe({"tasks": windows_tasks}))
+        if lease_tasks and self.slurm_lease_backend is not None:
+            merged.update(self.slurm_lease_backend.batch_probe({"tasks": lease_tasks}))
         return merged

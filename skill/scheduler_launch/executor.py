@@ -20,6 +20,7 @@ def execute_launch_intents(
     progress_fn: Callable[[dict], None] | None = None,
     commit_batch_size: int = 48,
     commit_max_delay_s: float = 2.0,
+    max_workers_per_node: int | None = None,
 ) -> list:
     """Execute launch_intent events, commit their results, and preserve event order.
 
@@ -34,10 +35,14 @@ def execute_launch_intents(
         if ev.get("type") == "launch_intent"
     ]
 
+    def _intent_node(ev: dict) -> str:
+        return str((ev.get("task") or {}).get("node")
+                   or (ev.get("node_state") or {}).get("name") or "")
+
     def _launch_one(idx: int, ev: dict):
         task = copy.deepcopy(ev.get("task") or {})
         node_state = copy.deepcopy(ev.get("node_state"))
-        node = task.get("node") or (node_state or {}).get("name") or ""
+        node = _intent_node(ev)
         try:
             with slot_lock_factory(str(node)):
                 ok, msg = launch_fn(task, node_state=node_state)
@@ -132,10 +137,26 @@ def execute_launch_intents(
         batch_size = max(1, int(commit_batch_size or 1))
         max_delay = max(0.05, float(commit_max_delay_s or 0.0))
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            pending = {
-                pool.submit(_launch_one, idx, ev)
-                for idx, ev in launch_intents
-            }
+            node_limit = workers if max_workers_per_node is None else max(
+                1, min(workers, int(max_workers_per_node or 1))
+            )
+            waiting = list(launch_intents)
+            pending = {}
+            active_by_node: dict[str, int] = {}
+
+            def _submit_ready() -> None:
+                while waiting and len(pending) < workers:
+                    for offset, (idx, ev) in enumerate(waiting):
+                        node = _intent_node(ev)
+                        if active_by_node.get(node, 0) < node_limit:
+                            break
+                    else:
+                        return
+                    waiting.pop(offset)
+                    pending[pool.submit(_launch_one, idx, ev)] = node
+                    active_by_node[node] = active_by_node.get(node, 0) + 1
+
+            _submit_ready()
             buffered: list[dict] = []
             buffered_since_at: float | None = None
             while pending:
@@ -145,12 +166,16 @@ def execute_launch_intents(
                         0.01,
                         max_delay - (time.monotonic() - buffered_since_at),
                     )
-                done, pending = wait(
+                done, _ = wait(
                     pending,
                     timeout=wait_timeout,
                     return_when=FIRST_COMPLETED,
                 )
                 ready = [future.result() for future in done]
+                for future in done:
+                    node = pending.pop(future)
+                    active_by_node[node] -= 1
+                _submit_ready()
                 if ready:
                     earliest = min(record["completed_at"] for record in ready)
                     buffered_since_at = (

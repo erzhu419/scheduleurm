@@ -58,9 +58,17 @@ def test_explicit_missing_file_is_not_silent_local_fallback(tmp_path):
     assert "FileNotFoundError" in result.stderr
 
 
+def test_empty_nodes_file_returns_empty_inventory(tmp_path):
+    path = tmp_path / "empty.json"
+    path.write_text("{}")
+    result = inventory(tmp_path, path)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == {}
+
+
 def test_invalid_nodes_file_reports_configuration_error(tmp_path):
     path = tmp_path / "bad.json"
-    for value in ([], {}, {"compute-a": "compute-a"}):
+    for value in ([], {"compute-a": "compute-a"}, {"": {}}):
         path.write_text(json.dumps(value))
         result = inventory(tmp_path, path)
         assert result.returncode != 0

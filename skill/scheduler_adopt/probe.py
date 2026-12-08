@@ -5,6 +5,7 @@ from __future__ import annotations
 import getpass
 import math
 import os
+import posixpath
 import shlex
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -210,7 +211,7 @@ def node_auto_adopt_roots(name: str, owner: str, *, deps: AdoptProbeDeps) -> lis
     out = []
     seen = set()
     for root in roots:
-        norm = os.path.normpath(root)
+        norm = posixpath.normpath(root)
         if not norm or norm == "." or norm in seen:
             continue
         seen.add(norm)
@@ -221,9 +222,9 @@ def node_auto_adopt_roots(name: str, owner: str, *, deps: AdoptProbeDeps) -> lis
 def path_under_roots(path: str, roots: list[str]) -> bool:
     if not path:
         return False
-    norm = os.path.normpath(path)
+    norm = posixpath.normpath(path)
     for root in roots:
-        root_norm = os.path.normpath(root)
+        root_norm = posixpath.normpath(root)
         if norm == root_norm or norm.startswith(root_norm.rstrip("/") + "/"):
             return True
     return False
@@ -240,14 +241,14 @@ def infer_adopt_cwd_from_cmdline(cmdline: str, roots: list[str]) -> str:
     for part in parts:
         if not part.startswith("/"):
             continue
-        path = os.path.normpath(part)
+        path = posixpath.normpath(part)
         if not path_under_roots(path, roots):
             continue
-        base = os.path.basename(path)
+        base = posixpath.basename(path)
         if base.startswith("python") and "/bin/" in path:
             continue
         if "." in base:
-            return os.path.dirname(path)
+            return posixpath.dirname(path)
         return path
     return ""
 
@@ -413,7 +414,7 @@ def collect_external_task_probe_data(
         name: {
             me,
             adopt_owner_by_node.get(name) or "",
-            *(os.path.basename(root.rstrip("/")) for root in adopt_roots_by_node.get(name, [])),
+            *(posixpath.basename(root.rstrip("/")) for root in adopt_roots_by_node.get(name, [])),
         }
         for name in adopt_node_names
     }

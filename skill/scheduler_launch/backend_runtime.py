@@ -10,11 +10,13 @@ try:
         LegacyExternalBackend as _LegacyExternalBackend,
         build_hybrid_backend_deps as _build_hybrid_backend_deps,
         build_local_backend_runtime_deps as _build_local_backend_runtime_deps,
+        build_slurm_lease_backend_deps as _build_slurm_lease_backend_deps,
         build_windows_backend_runtime_deps as _build_windows_backend_runtime_deps,
     )
     from scheduler_backend.runtime import build_backend_runtime as _build_backend_runtime
     from scheduler_backend.hybrid import HybridBackend as _HybridBackendImpl
     from scheduler_backend.local_backend import LocalBackend as _LocalBackendImpl
+    from scheduler_slurm_lease.backend import SlurmLeaseBackend as _SlurmLeaseBackendImpl
     from scheduler_windows.backend import WindowsBackend as _WindowsBackendImpl
 except ModuleNotFoundError:
     from ..scheduler_backend_facade import (
@@ -22,11 +24,13 @@ except ModuleNotFoundError:
         LegacyExternalBackend as _LegacyExternalBackend,
         build_hybrid_backend_deps as _build_hybrid_backend_deps,
         build_local_backend_runtime_deps as _build_local_backend_runtime_deps,
+        build_slurm_lease_backend_deps as _build_slurm_lease_backend_deps,
         build_windows_backend_runtime_deps as _build_windows_backend_runtime_deps,
     )
     from ..scheduler_backend_runtime import build_backend_runtime as _build_backend_runtime
     from ..scheduler_hybrid_backend import HybridBackend as _HybridBackendImpl
     from ..scheduler_local_backend import LocalBackend as _LocalBackendImpl
+    from ..scheduler_slurm_lease.backend import SlurmLeaseBackend as _SlurmLeaseBackendImpl
     from ..scheduler_windows_backend import WindowsBackend as _WindowsBackendImpl
 
 
@@ -40,6 +44,9 @@ def build_launch_backend_runtime_exports(namespace: Mapping[str, Any]) -> dict[s
 
     def _local_backend_runtime_deps():
         return _build_local_backend_runtime_deps(namespace)
+
+    def _slurm_lease_backend_deps():
+        return _build_slurm_lease_backend_deps(namespace)
 
     def _hybrid_backend_deps():
         return _build_hybrid_backend_deps(namespace)
@@ -60,6 +67,8 @@ def build_launch_backend_runtime_exports(namespace: Mapping[str, Any]) -> dict[s
         local_deps_factory=_local_backend_runtime_deps,
         hybrid_deps_factory=_hybrid_backend_deps,
         legacy_external_message=_legacy_external_message_fallback,
+        slurm_lease_backend_impl=_SlurmLeaseBackendImpl,
+        slurm_lease_deps_factory=_slurm_lease_backend_deps,
     )
 
     def _requires_local_capacity_check(
@@ -86,10 +95,12 @@ def build_launch_backend_runtime_exports(namespace: Mapping[str, Any]) -> dict[s
         "Backend": Backend,
         "_windows_backend_runtime_deps": _windows_backend_runtime_deps,
         "_local_backend_runtime_deps": _local_backend_runtime_deps,
+        "_slurm_lease_backend_deps": _slurm_lease_backend_deps,
         "_hybrid_backend_deps": _hybrid_backend_deps,
         "_BACKEND_RUNTIME": backend_runtime,
         "WindowsBackend": backend_runtime.WindowsBackend,
         "LocalBackend": backend_runtime.LocalBackend,
+        "SlurmLeaseBackend": backend_runtime.SlurmLeaseBackend,
         "LegacyExternalBackend": backend_runtime.LegacyExternalBackend,
         "HybridBackend": backend_runtime.HybridBackend,
         "_BACKEND": backend_runtime.backend,

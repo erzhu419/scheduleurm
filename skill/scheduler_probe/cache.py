@@ -60,5 +60,6 @@ def load_node_probe_cache(
         rec = dict(state)
         rec["probe_fallback"] = "stale_node_probe_cache"
         rec["probe_cache_age_s"] = int(age)
+        rec["probe_cache_ts"] = ts
         out[name] = rec
     return out

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import time
+from threading import Lock, Thread
 from typing import Any, Mapping, Optional
 
 
@@ -11,6 +12,9 @@ def _ns(namespace: Mapping[str, Any], name: str) -> Any:
 
 def build_submit_helpers_runtime_exports(namespace: dict[str, Any]) -> dict[str, Any]:
     exports: dict[str, Any] = {}
+    artifact_lock = Lock()
+    artifact_worker = None
+    watch_artifact_probes = None
 
     simple_impl_exports = {
         "_cmd_looks_like_training": "_cmd_looks_like_training_impl",
@@ -116,14 +120,52 @@ def build_submit_helpers_runtime_exports(namespace: dict[str, Any]) -> dict[str,
         state: dict,
         run_key=None,
         identity_index=None,
+        *,
+        artifact_probes=None,
     ) -> Optional[str]:
         return _ns(namespace, "_same_run_identity_live_artifact_reason_impl")(
             task,
             state,
             run_key,
             identity_index,
+            artifact_probes=artifact_probes,
             deps=_ns(namespace, "_task_identity_deps")(),
         )
+
+    def _dispatch_artifact_probes_outside_lock(purpose: str, *, task_ids=None):
+        try:
+            snapshot = _ns(namespace, "_load_state_shared_snapshot")(f"{purpose}:snapshot")
+            return _ns(namespace, "_collect_dispatch_artifact_probes_impl")(
+                snapshot, target_task_ids=task_ids,
+                deps=_ns(namespace, "_task_identity_deps")(),
+            )
+        except Exception as exc:
+            _ns(namespace, "notify")(
+                "dispatch_artifact_probe_error",
+                {"purpose": purpose, "error": str(exc)[:200]},
+                feishu_enabled=False,
+            )
+            return None
+
+    def _start_watch_artifact_probes():
+        nonlocal artifact_worker
+
+        def collect():
+            nonlocal watch_artifact_probes
+            result = _dispatch_artifact_probes_outside_lock("watch:dispatch-artifacts")
+            if result is not None:
+                with artifact_lock:
+                    watch_artifact_probes = result
+
+        with artifact_lock:
+            if artifact_worker is not None and artifact_worker.is_alive():
+                return
+            artifact_worker = Thread(target=collect, name="scheduleurm-prior-launch-probes", daemon=True)
+            artifact_worker.start()
+
+    def _watch_artifact_probe_snapshot():
+        with artifact_lock:
+            return watch_artifact_probes
 
     def _mark_user_cancelled(task: dict, reason: str = "user cancel") -> None:
         return _ns(namespace, "_mark_user_cancelled_impl")(
@@ -231,6 +273,9 @@ def build_submit_helpers_runtime_exports(namespace: dict[str, Any]) -> dict[str,
         "_task_has_recorded_launch_artifacts": _task_has_recorded_launch_artifacts,
         "_recorded_launch_safety_state": _recorded_launch_safety_state,
         "_same_run_identity_live_artifact_reason": _same_run_identity_live_artifact_reason,
+        "_dispatch_artifact_probes_outside_lock": _dispatch_artifact_probes_outside_lock,
+        "_start_watch_artifact_probes": _start_watch_artifact_probes,
+        "_watch_artifact_probe_snapshot": _watch_artifact_probe_snapshot,
         "_mark_user_cancelled": _mark_user_cancelled,
         "_queued_artifact_reconcile_deps": _queued_artifact_reconcile_deps,
         "_queued_launch_artifacts": _queued_launch_artifacts,

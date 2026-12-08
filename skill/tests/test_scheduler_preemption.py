@@ -85,6 +85,15 @@ def test_preempt_evicts_until_cpu_and_ram_deficit_are_covered():
     assert all(task["status"] == "queued" for task in state["tasks"][1:])
 
 
+def test_preempt_does_not_treat_missing_or_down_capacity_as_resource_deficit():
+    for nodes in ([], [{"name": "n1", "alive": False}], [{"name": "n2", "alive": True}]):
+        calls = []
+        state = {"tasks": [_queued_high(), _victim("keep")]}
+        assert preempt_for_high_priority(state, nodes, deps=_deps(calls)) == []
+        assert not calls
+        assert state["tasks"][1]["status"] == "running"
+
+
 def test_preempt_skips_ineligible_victims_and_slurm_managed_tasks():
     evictions = []
     state = {

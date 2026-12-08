@@ -2,8 +2,11 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import re
+import subprocess
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Callable, Optional
 
 
@@ -41,6 +44,7 @@ def windows_backend_launch(
 ) -> tuple[bool, str]:
     node = task["node"]
     node_info = deps.node_configs.get(node, {}) or {}
+    is_local = os.name == "nt" and node_info.get("host") is None
     if int(task.get("est_vram_mb") or 0) > 0:
         block = deps.node_cpu_fallback_block_reason(task, node, node_info)
         if block:
@@ -59,12 +63,15 @@ def windows_backend_launch(
     if not ok:
         return False, f"windows detacher deploy failed: {detacher}"
 
-    cwd = deps.windows_path_for_node(node, task.get("cwd") or "")
+    cwd = (task.get("cwd") or "") if is_local else deps.windows_path_for_node(node, task.get("cwd") or "")
     log_path = deps.log_path(task)
     py = node_info.get("windows_python") or "python"
     ps_cwd_check = f"if (Test-Path -LiteralPath {deps.ps_quote(cwd)}) {{ 'OK' }} else {{ 'MISSING' }}"
     try:
-        rc_cwd, out_cwd, err_cwd = deps.run_windows_ps(node, ps_cwd_check, timeout=10, check=False)
+        if is_local:
+            rc_cwd, out_cwd, err_cwd = 0, "OK" if Path(cwd).is_dir() else "MISSING", ""
+        else:
+            rc_cwd, out_cwd, err_cwd = deps.run_windows_ps(node, ps_cwd_check, timeout=10, check=False)
     except Exception as exc:
         return False, f"cwd check failed on {node}: {str(exc)[:160]}"
     if rc_cwd != 0 or "OK" not in out_cwd:
@@ -79,6 +86,7 @@ def windows_backend_launch(
         "NUMEXPR_NUM_THREADS": "1",
         "PYTHONUTF8": "1",
         "PYTHONIOENCODING": "utf-8",
+        "PYTHONUNBUFFERED": "1",
         "SCHEDULEURM_WINDOWS_AUTO_PIN": "1",
         "SCHEDULEURM_PIN_QUIET": "1",
     })
@@ -90,7 +98,18 @@ def windows_backend_launch(
             continue
         env[key] = value
 
-    cmd_payload = deps.windows_prepare_command(task)
+    if is_local:
+        command = str(task.get("cmd") or "").strip()
+        command = re.sub(
+            r"^python(?:3(?:\.\d+)?)?(?:\.exe)?(?=\s|$)",
+            lambda match: subprocess.list2cmdline([py]),
+            command, count=1, flags=re.IGNORECASE,
+        )
+        if task.get("resume_from") and task.get("resume_flag"):
+            command += " " + subprocess.list2cmdline([task["resume_flag"], task["resume_from"]])
+        cmd_payload = {"cmdline": command}
+    else:
+        cmd_payload = deps.windows_prepare_command(task)
     env.update(cmd_payload.pop("env", {}) or {})
     payload = {
         "task_id": task.get("id"),
@@ -122,6 +141,34 @@ def windows_backend_launch(
     boot_err_path = log_path + f".{launch_nonce}.boot.err"
     payload["wrapper_pid_path"] = pid_path
     payload_b64 = base64.b64encode(json.dumps(payload).encode("utf-8")).decode("ascii")
+
+    if is_local:
+        try:
+            Path(payload_path).parent.mkdir(parents=True, exist_ok=True)
+            Path(payload_path).write_text(payload_b64, encoding="ascii")
+            result = subprocess.run(
+                [py, detacher, py, launcher, payload_path, boot_out_path, boot_err_path, pid_path, "--local"],
+                capture_output=True, encoding="utf-8", errors="replace", timeout=20,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            match = re.search(r"PID=(\d+)", result.stdout or "")
+            if result.returncode or not match:
+                return False, f"Windows local detacher failed: {(result.stderr or result.stdout).strip()[:200]}"
+            task["remote_pids"] = [int(match.group(1))]
+            task["process_group"] = int(match.group(1))
+            task["log_path"] = log_path
+            task["bootstrap_stdout_path"] = boot_out_path
+            task["bootstrap_stderr_path"] = boot_err_path
+            task["wrapper_pid_path"] = pid_path
+            task["status"] = "running"
+            task["started_at"] = deps.now()
+            deps.remember_last_placement(task)
+            task["peak_vram_mb"] = 0
+            task["peak_ram_mb"] = 0
+            deps.set_current_usage(task, 0, 0, 0.0)
+            return True, f"win_pid={match.group(1)}"
+        except Exception as exc:
+            return False, f"Windows local launch failed: {str(exc)[:200]}"
 
     write_payload_ps = rf'''
 $ErrorActionPreference = "Stop"

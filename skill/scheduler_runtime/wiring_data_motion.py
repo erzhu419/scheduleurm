@@ -85,6 +85,8 @@ def build_launch_cwd_staging_deps(namespace: Mapping[str, Any]) -> LaunchCwdStag
         rsync_path_for_node=_ns(namespace, "_rsync_path_for_node"),
         ssh_rsync_shell_for_node=_ns(namespace, "_ssh_rsync_shell_for_node"),
         relay_ssh_target_for_node=_ns(namespace, "_relay_ssh_target_for_node"),
+        ssh_base_args=_ns(namespace, "_ssh_base_args"),
+        remote_bash_command_for_node=_ns(namespace, "_remote_bash_command_for_node"),
         run_control_subprocess=_ns(namespace, "_run_control_subprocess"),
     )
 

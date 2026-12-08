@@ -1,0 +1,755 @@
+"""Slurm lease backend and batch node prober for Scheduleurm.
+
+Routes compute-node launches, probes, and kills through a shared NFS lease pool
+managed by normal-user Slurm jobs on the login node (zero sudo).
+"""
+
+from __future__ import annotations
+
+import base64
+from collections import defaultdict
+from dataclasses import dataclass
+import getpass
+import hashlib
+import json
+import os
+import re
+import secrets
+import shlex
+import socket
+import subprocess
+from threading import Lock
+import time
+from typing import Any, Callable, Optional
+
+from .agent_script import LEASE_AGENT_SHA256, LEASE_AGENT_SOURCE
+from .broker_script import LEASE_BROKER_SHA256, LEASE_BROKER_SOURCE
+
+try:
+    from scheduler_cpu.capacity import reserved_cpu_slots_for_task
+    from scheduler_transport.budget import TransportBusy
+except ModuleNotFoundError:
+    from ..scheduler_cpu.capacity import reserved_cpu_slots_for_task
+    from ..scheduler_transport.budget import TransportBusy
+
+
+def _completion_wrapper(inner: str, status_path: str, status_token: str) -> str:
+    try:
+        from scheduler_backend.local_launch import _completion_wrapper as _impl
+    except ModuleNotFoundError:
+        from ..scheduler_backend.local_launch import _completion_wrapper as _impl
+    return _impl(inner, status_path, status_token)
+
+
+DEFAULT_LEASE_ROOT = "~/scheduleurm_work/.slurm_leases"
+DEFAULT_SLURM_BIN_DIR = ""
+
+
+def node_uses_slurm_lease(node: Optional[str], node_configs: dict) -> bool:
+    if not node:
+        return False
+    info = (node_configs or {}).get(node) or {}
+    return bool(info.get("slurm_lease"))
+
+
+def lease_settings_for_node(node: str, node_configs: dict) -> dict:
+    info = (node_configs or {}).get(node) or {}
+    if "slurm_lease_qos" in info:
+        qos = str(info.get("slurm_lease_qos") or "").strip()
+    else:
+        qos = str(os.environ.get("SCHEDULEURM_SLURM_LEASE_QOS", "research") or "").strip()
+    raw_max_total = info.get("slurm_lease_max_total_cpus")
+    if raw_max_total is None:
+        max_total_cpus = 48 if qos == "research" else 0
+    else:
+        max_total_cpus = max(0, int(raw_max_total))
+    default_max_lease = max_total_cpus if max_total_cpus > 0 else 48
+    max_lease_cpus = max(
+        1,
+        int(info.get("slurm_lease_max_lease_cpus") or default_max_lease),
+    )
+    if max_total_cpus > 0:
+        max_lease_cpus = min(max_lease_cpus, max_total_cpus)
+    explicit_root = str(info.get("slurm_lease_root") or os.environ.get("SCHEDULEURM_SLURM_LEASE_ROOT") or "").strip()
+    if explicit_root:
+        lease_root = explicit_root
+    elif info.get("remote_workspace_root"):
+        lease_root = f"{str(info['remote_workspace_root']).rstrip('/')}/.slurm_leases"
+    else:
+        lease_root = DEFAULT_LEASE_ROOT
+    slurm_bin_dir = str(
+        info.get("slurm_bin_dir") or os.environ.get("SCHEDULEURM_SLURM_BIN_DIR") or DEFAULT_SLURM_BIN_DIR
+    ).strip()
+    return {
+        "target_node": str(info.get("slurm_lease_node") or node),
+        "lease_root": lease_root,
+        "slurm_bin_dir": slurm_bin_dir,
+        "partition": str(info.get("slurm_lease_partition") or "cpu"),
+        "qos": qos,
+        "cpus_per_slot": max(1, int(info.get("slurm_lease_cpus_per_slot") or 1)),
+        "max_total_cpus": max_total_cpus,
+        "max_jobs": max(1, int(info.get("slurm_lease_max_jobs") or 8)),
+        "chunk_cpus": max(1, int(info.get("slurm_lease_chunk_cpus") or 8)),
+        "max_lease_cpus": max_lease_cpus,
+        "idle_timeout_s": max(30, int(info.get("slurm_lease_idle_timeout_s") or 180)),
+        "walltime": str(info.get("slurm_lease_walltime") or ""),
+        "lease_start_timeout_s": max(5, int(info.get("slurm_lease_start_timeout_s") or 20)),
+        "agent_python": str(info.get("slurm_lease_agent_python") or info.get("resume_scan_python") or ""),
+    }
+
+
+def _client_id() -> str:
+    host = re.sub(r"[^A-Za-z0-9_.-]+", "_", socket.gethostname() or "host")[:32]
+    try:
+        user = re.sub(r"[^A-Za-z0-9_.-]+", "_", getpass.getuser() or "user")[:24]
+    except Exception:
+        user = "user"
+    return f"{host}:{user}"
+
+
+def _lease_log_path(lease_root: str, task_id: Any, launch_token: str) -> str:
+    safe_id = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(task_id or "task"))
+    short_tok = re.sub(r"[^A-Za-z0-9]+", "", str(launch_token or ""))[:8] or "tok"
+    return f"{lease_root.rstrip('/')}/logs/{safe_id}_{short_tok}.log"
+
+
+def _lease_exit_status_path(lease_root: str, task_id: Any, launch_token: str) -> str:
+    safe_id = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(task_id or "task"))
+    digest = hashlib.sha256(str(launch_token or "").encode("utf-8", errors="replace")).hexdigest()[:24]
+    return f"{lease_root.rstrip('/')}/status/exit_{safe_id}_{digest}.status"
+
+
+def _deploy_scripts_command(lease_root: str) -> str:
+    root_q = shlex.quote(lease_root)
+    version_tag = f"{LEASE_AGENT_SHA256[:16]}:{LEASE_BROKER_SHA256[:16]}"
+    agent_b64 = base64.b64encode(LEASE_AGENT_SOURCE.encode("utf-8")).decode("ascii")
+    broker_b64 = base64.b64encode(LEASE_BROKER_SOURCE.encode("utf-8")).decode("ascii")
+    return (
+        f"root={root_q}; ver={shlex.quote(version_tag)}; "
+        "mkdir -p \"$root/leases\" \"$root/logs\" \"$root/status\" && "
+        "if [ \"$(cat \"$root/.scripts_version\" 2>/dev/null || true)\" != \"$ver\" ] || "
+        "[ ! -x \"$root/lease_agent.py\" ] || [ ! -x \"$root/lease_broker.py\" ]; then "
+        "tmp_a=\"$root/.lease_agent.py.tmp.$$\"; tmp_b=\"$root/.lease_broker.py.tmp.$$\"; "
+        f"printf '%s' {shlex.quote(agent_b64)} | base64 -d > \"$tmp_a\" && chmod 0755 \"$tmp_a\" && mv -f \"$tmp_a\" \"$root/lease_agent.py\" && "
+        f"printf '%s' {shlex.quote(broker_b64)} | base64 -d > \"$tmp_b\" && chmod 0755 \"$tmp_b\" && mv -f \"$tmp_b\" \"$root/lease_broker.py\" && "
+        "printf '%s\\n' \"$ver\" > \"$root/.scripts_version.tmp.$$\" && mv -f \"$root/.scripts_version.tmp.$$\" \"$root/.scripts_version\"; "
+        "fi"
+    )
+
+
+_RESOLVED_LEASE_ROOT_CACHE: dict[tuple[str, str], str] = {}
+_RESOLVED_LEASE_ROOT_LOCK = Lock()
+
+
+def _resolve_remote_lease_root(
+    node: str,
+    lease_root: str,
+    *,
+    run_on: Callable[..., tuple[int, str, str]],
+) -> tuple[bool, str, str]:
+    raw = str(lease_root or "").strip()
+    if not raw:
+        return False, "", "slurm_lease_root is empty"
+    if not (raw == "~" or raw.startswith("~/") or raw.startswith("$HOME/") or raw == "$HOME"):
+        return True, raw, ""
+    key = (node, raw)
+    with _RESOLVED_LEASE_ROOT_LOCK:
+        cached = _RESOLVED_LEASE_ROOT_CACHE.get(key)
+        if cached:
+            return True, cached, ""
+    rc, out, err = run_on(node, 'printf "%s\\n" "$HOME"', timeout=15, check=False)
+    home = (out or "").strip().splitlines()[-1].strip() if (out or "").strip() else ""
+    if rc != 0 or not home.startswith("/"):
+        return False, "", f"failed to resolve remote $HOME for slurm_lease_root (rc={rc}): {(err or out).strip()[:160]}"
+    home = home.rstrip("/")
+    if raw in ("~", "$HOME"):
+        resolved = home
+    elif raw.startswith("~/"):
+        resolved = f"{home}/{raw[2:]}"
+    else:
+        resolved = f"{home}/{raw[len('$HOME/'):]}"
+    with _RESOLVED_LEASE_ROOT_LOCK:
+        _RESOLVED_LEASE_ROOT_CACHE[key] = resolved
+    return True, resolved, ""
+
+
+def _ensure_remote_scripts(
+    node: str,
+    lease_root: str,
+    *,
+    run_on: Callable[..., tuple[int, str, str]],
+    deploy_cache: dict,
+    deploy_lock: Lock,
+) -> tuple[bool, str]:
+    version_tag = f"{LEASE_AGENT_SHA256[:16]}:{LEASE_BROKER_SHA256[:16]}"
+    key = lease_root
+    with deploy_lock:
+        if deploy_cache.get(key) == version_tag:
+            return True, ""
+        cmd = _deploy_scripts_command(lease_root)
+        rc, _out, err = run_on(node, cmd, timeout=20, check=False)
+        if rc != 0:
+            return False, f"failed to deploy slurm lease scripts to {lease_root} (rc={rc}): {err.strip()[:200]}"
+        deploy_cache[key] = version_tag
+        return True, ""
+
+
+def _invoke_broker(
+    node: str,
+    lease_root: str,
+    slurm_bin_dir: str,
+    subcmd_args: list[str],
+    *,
+    payload: Optional[dict],
+    timeout: int,
+    run_on: Callable[..., tuple[int, str, str]],
+    deploy_cache: dict,
+    deploy_lock: Lock,
+) -> tuple[bool, dict, str]:
+    ok_root, resolved_root, root_err = _resolve_remote_lease_root(node, lease_root, run_on=run_on)
+    if not ok_root:
+        return False, {}, root_err
+    lease_root = resolved_root
+    ok_dep, dep_err = _ensure_remote_scripts(
+        node, lease_root, run_on=run_on, deploy_cache=deploy_cache, deploy_lock=deploy_lock
+    )
+    if not ok_dep:
+        return False, {}, dep_err
+    broker_path = f"{lease_root.rstrip('/')}/lease_broker.py"
+    quoted_args = " ".join(
+        shlex.quote(str(a))
+        for a in [broker_path, "--lease-root", lease_root, "--slurm-bin-dir", slurm_bin_dir, *subcmd_args]
+    )
+    py_cmd = f"PY=$(command -v python3 || command -v python); \"$PY\" {quoted_args}"
+    if payload is not None:
+        raw_b64 = base64.b64encode(json.dumps(payload, separators=(",", ":")).encode("utf-8")).decode("ascii")
+        full_cmd = f"printf '%s' {shlex.quote(raw_b64)} | base64 -d | ({py_cmd})"
+    else:
+        full_cmd = f"({py_cmd}) </dev/null"
+    rc, out, err = run_on(node, full_cmd, timeout=timeout, check=False)
+    if rc != 0:
+        detail = (err.strip() or out.strip())[:240]
+        return False, {}, f"lease_broker rc={rc}: {detail}"
+    text = (out or "").strip()
+    if not text:
+        return False, {}, f"lease_broker returned empty output: {(err or '').strip()[:200]}"
+    # Parse the last JSON line in case login profile printed noise.
+    for line in reversed(text.splitlines()):
+        line = line.strip()
+        if line.startswith("{") and line.endswith("}"):
+            try:
+                parsed = json.loads(line)
+                if isinstance(parsed, dict):
+                    return True, parsed, ""
+            except ValueError:
+                continue
+    return False, {}, f"lease_broker invalid JSON: {text[:200]}"
+
+
+_SHARED_DEPLOY_CACHE: dict = {}
+_SHARED_DEPLOY_LOCK = Lock()
+
+
+@dataclass(frozen=True)
+class SlurmLeaseProbeDeps:
+    node_configs: dict
+    run_on: Callable[..., tuple[int, str, str]]
+    now: Callable[[], float] = time.time
+
+
+def probe_slurm_lease_nodes_batch(
+    names: list[str],
+    *,
+    deps: SlurmLeaseProbeDeps,
+) -> dict[str, dict]:
+    eligible = [n for n in names if node_uses_slurm_lease(n, deps.node_configs)]
+    if not eligible:
+        return {}
+    # Group by (lease_root, qos, partition, cpus_per_slot, max_total_cpus, max_jobs)
+    groups: dict[tuple, list[str]] = defaultdict(list)
+    for name in eligible:
+        cfg = lease_settings_for_node(name, deps.node_configs)
+        gkey = (
+            cfg["lease_root"],
+            cfg["slurm_bin_dir"],
+            cfg["partition"],
+            cfg["qos"],
+            cfg["cpus_per_slot"],
+            cfg["max_total_cpus"],
+            cfg["max_jobs"],
+        )
+        groups[gkey].append(name)
+
+    results: dict[str, dict] = {}
+    for gkey, group_names in groups.items():
+        lease_root, slurm_bin_dir, partition, qos, cpus_per_slot, max_total_cpus, max_jobs = gkey
+        rep = group_names[0]
+        target_names = [lease_settings_for_node(n, deps.node_configs)["target_node"] for n in group_names]
+        probe_started_at = deps.now()
+        try:
+            ok, data, err = _invoke_broker(
+                rep,
+                lease_root,
+                slurm_bin_dir,
+                [
+                    "probe",
+                    "--nodes", *target_names,
+                    "--qos", qos,
+                    "--partition", partition,
+                    "--cpus-per-slot", str(cpus_per_slot),
+                    "--max-total-cpus", str(max_total_cpus),
+                    "--max-jobs", str(max_jobs),
+                ],
+                payload=None,
+                timeout=20,
+                run_on=deps.run_on,
+                deploy_cache=_SHARED_DEPLOY_CACHE,
+                deploy_lock=_SHARED_DEPLOY_LOCK,
+            )
+        except TransportBusy as exc:
+            for name in group_names:
+                results[name] = {
+                    "name": name,
+                    "alive": None,
+                    "transport_waiting": True,
+                    "error": str(exc),
+                }
+            continue
+        except subprocess.TimeoutExpired:
+            for name in group_names:
+                results[name] = {
+                    "name": name,
+                    "alive": False,
+                    "error": f"slurm lease batch probe timed out on {rep}",
+                }
+            continue
+        except Exception as exc:
+            for name in group_names:
+                results[name] = {
+                    "name": name,
+                    "alive": False,
+                    "error": f"slurm lease batch probe failed: {str(exc)[:180]}",
+                }
+            continue
+
+        if not ok or not data.get("ok"):
+            msg = err or str(data.get("error") or "slurm lease probe error")
+            for name in group_names:
+                results[name] = {"name": name, "alive": False, "error": msg[:200]}
+            continue
+
+        raw_nodes = data.get("nodes") or {}
+        for name in group_names:
+            info = deps.node_configs.get(name) or {}
+            tname = lease_settings_for_node(name, deps.node_configs)["target_node"]
+            row = raw_nodes.get(tname)
+            if not isinstance(row, dict) or not row.get("alive"):
+                results[name] = {
+                    "name": name,
+                    "alive": False,
+                    "error": (row or {}).get("error") or f"node {tname} unavailable in slurm",
+                }
+                continue
+
+            total_cpu = int(info.get("cpu_cores") or row.get("slurm_total_cpus") or 1)
+            free_slots = max(0, min(total_cpu, int(row.get("free_slots") or 0)))
+            probed_total_ram = int(row.get("total_ram_mb") or 0)
+            free_ram = int(row.get("free_ram_mb") or 0)
+            declared_ram = int(info.get("ram_mb") or 0)
+            if declared_ram and probed_total_ram:
+                total_ram = min(declared_ram, probed_total_ram)
+            elif probed_total_ram:
+                total_ram = probed_total_ram
+            elif declared_ram:
+                total_ram = declared_ram
+            else:
+                total_ram = free_ram + 1
+            sched_free_ram = min(free_ram, total_ram) if total_ram else free_ram
+
+            node_res = {
+                "name": name,
+                "alive": True,
+                "gpus": [],
+                "free_ram_mb": sched_free_ram,
+                "actual_free_ram_mb": free_ram,
+                "total_ram_mb": total_ram,
+                "free_cpu": free_slots,
+                "total_cpu": total_cpu,
+                "loadavg": float(row.get("loadavg") or 0.0),
+                "cores": int(row.get("cores") or row.get("slurm_total_cpus") or total_cpu),
+                "probe_source": "slurm_lease",
+                "cpu_probe_started_at": probe_started_at,
+                "slurm_lease_active": True,
+                "slurm_state": row.get("slurm_state"),
+                "slurm_total_cpus": int(row.get("slurm_total_cpus") or 0),
+                "slurm_alloc_cpus": int(row.get("slurm_alloc_cpus") or 0),
+                "slurm_idle_cpus": int(row.get("slurm_idle_cpus") or 0),
+                "slurm_lease_count": int(row.get("lease_count") or 0),
+                "slurm_lease_slots_total": int(row.get("lease_slots_total") or 0),
+                "slurm_lease_slots_used": int(row.get("lease_slots_used") or 0),
+                "slurm_lease_slots_free": int(row.get("lease_slots_free") or 0),
+                "slurm_lease_job_ids": list(row.get("lease_job_ids") or []),
+                "slurm_lease_expandable_slots": int(row.get("expandable_slots") or 0),
+                "slurm_qos": data.get("qos"),
+                "slurm_qos_cpus_used": int(data.get("qos_cpus_used") or 0),
+                "slurm_qos_max_total_cpus": int(data.get("qos_max_total_cpus") or 0),
+                "slurm_qos_remaining_cpus": data.get("qos_remaining_cpus"),
+                "slurm_user_jobs": int(data.get("user_slurm_jobs") or 0),
+                "slurm_max_jobs": int(data.get("max_slurm_jobs") or 0),
+            }
+            user_threads = row.get("user_threads")
+            user_thread_limit = row.get("user_thread_limit")
+            if user_threads is not None:
+                node_res["user_threads"] = int(user_threads)
+            if user_thread_limit is not None:
+                node_res["user_thread_limit"] = int(user_thread_limit)
+                if user_threads is not None:
+                    node_res["free_user_threads"] = max(0, int(user_thread_limit) - int(user_threads))
+            results[name] = node_res
+    return results
+
+
+@dataclass(frozen=True)
+class SlurmLeaseBackendDeps:
+    node_configs: dict
+    remote_path_for_node: Callable[[str, str], str]
+    apply_node_cmd_rewrites: Callable[[str, str], str]
+    rewrite_command_paths_for_node: Callable[[str, str], str]
+    inject_python_u: Callable[[str], str]
+    maybe_wrap_docker: Callable[[dict, str, str], tuple[str, Optional[str]]]
+    run_on: Callable[..., tuple[int, str, str]]
+    node_launch_extra_env: Callable[[dict], dict]
+    safe_extra_env_items: Callable[[dict], list[tuple[str, str]]]
+    remember_last_placement: Callable[[dict], Any]
+    set_current_usage: Callable[[dict, int, int, float], Any]
+    task_pids: Callable[[dict], list[int]]
+    task_process_groups: Callable[[dict], list[int]]
+    running_probe_timeout_s: int = 30
+    now: Callable[[], float] = time.time
+    sleep: Callable[[float], Any] = time.sleep
+
+
+class SlurmLeaseBackend:
+    """Backend dispatching tasks into shared Slurm lease jobs (zero sudo)."""
+
+    name = "slurm_lease"
+
+    def __init__(self, deps: SlurmLeaseBackendDeps | Callable[[], SlurmLeaseBackendDeps]):
+        self._deps_source = deps
+        self._cwd_probe_cache: dict = {}
+        self._cwd_probe_locks: dict = defaultdict(Lock)
+
+    @property
+    def deps(self) -> SlurmLeaseBackendDeps:
+        if callable(self._deps_source):
+            return self._deps_source()
+        return self._deps_source
+
+    def requires_local_capacity_check(
+        self,
+        node: str,
+        task: Optional[dict] = None,
+        node_state: Optional[dict] = None,
+    ) -> bool:
+        return True
+
+    def _probe_cwd(self, node: str, remote_cwd: str, deps: SlurmLeaseBackendDeps) -> tuple[bool, str]:
+        info = deps.node_configs.get(node) or {}
+        cache_key = (info.get("shared_workspace_group") or node, remote_cwd)
+        with self._cwd_probe_locks[cache_key]:
+            checked_at = self._cwd_probe_cache.get(cache_key)
+            if checked_at is not None and 0 <= deps.now() - checked_at < 60:
+                return True, ""
+            rc = 1
+            err = ""
+            for attempt, timeout_s in enumerate((10, 20), start=1):
+                try:
+                    rc, _, err = deps.run_on(
+                        node,
+                        f"test -d {shlex.quote(remote_cwd)}",
+                        timeout=timeout_s,
+                        check=False,
+                    )
+                except subprocess.TimeoutExpired:
+                    rc, err = 124, f"timeout after {timeout_s}s"
+                except Exception as exc:
+                    rc, err = 255, str(exc)
+                if rc == 0:
+                    self._cwd_probe_cache[cache_key] = deps.now()
+                    return True, ""
+                if attempt == 1:
+                    deps.sleep(0.5)
+            return False, f"cwd missing or probe failed on {node}: {remote_cwd} (rc={rc} {err.strip()[:160]})"
+
+    def launch(self, task: dict, node_state: Optional[dict] = None) -> tuple[bool, str]:
+        deps = self.deps
+        node = str(task["node"])
+        cfg = lease_settings_for_node(node, deps.node_configs)
+        remote_cwd = deps.remote_path_for_node(node, task["cwd"])
+
+        inner = deps.apply_node_cmd_rewrites(node, task["cmd"])
+        inner = deps.rewrite_command_paths_for_node(node, inner)
+        inner = deps.inject_python_u(inner)
+        resume_path = task.get("resume_from")
+        resume_flag = task.get("resume_flag") or ""
+        if resume_path and resume_flag:
+            inner = f"{inner} {resume_flag} {shlex.quote(deps.remote_path_for_node(node, resume_path))}"
+        inner, docker_err = deps.maybe_wrap_docker(task, inner, remote_cwd)
+        if docker_err:
+            return False, docker_err
+
+        ok_cwd, cwd_msg = self._probe_cwd(node, remote_cwd, deps)
+        if not ok_cwd:
+            return False, cwd_msg
+
+        ok_root, resolved_lease_root, root_err = _resolve_remote_lease_root(
+            node, cfg["lease_root"], run_on=deps.run_on
+        )
+        if not ok_root:
+            return False, root_err
+
+        launch_token = str(task.get("launch_token") or secrets.token_hex(16))
+        client_id = _client_id()
+        task_id = str(task.get("id") or "task")
+        task_key = f"{client_id}:{task_id}:{launch_token[:12]}"
+        log_path = _lease_log_path(resolved_lease_root, task_id, launch_token)
+        status_path = _lease_exit_status_path(resolved_lease_root, task_id, launch_token)
+        wrapped_cmd = _completion_wrapper(inner, status_path, launch_token)
+
+        env_dict: dict[str, str] = {
+            "CUDA_VISIBLE_DEVICES": "",
+            "SCHEDULEURM_TASK_ID": task_id,
+            "SCHEDULEURM_LAUNCH_TOKEN": launch_token,
+        }
+        for key, value in deps.safe_extra_env_items(deps.node_launch_extra_env(task)):
+            env_dict[str(key)] = str(value)
+
+        reserved_slots = max(1, reserved_cpu_slots_for_task(task, default_cpu_cores=1))
+        broker_payload = {
+            "node": cfg["target_node"],
+            "task_key": task_key,
+            "task_id": task_id,
+            "client_id": client_id,
+            "cwd": remote_cwd,
+            "wrapped_cmd": wrapped_cmd,
+            "log_path": log_path,
+            "exit_status_path": status_path,
+            "exit_status_token": launch_token,
+            "env": env_dict,
+            "reserved_slots": reserved_slots,
+            "cpus_per_slot": cfg["cpus_per_slot"],
+            "qos": cfg["qos"],
+            "partition": cfg["partition"],
+            "max_total_cpus": cfg["max_total_cpus"],
+            "max_jobs": cfg["max_jobs"],
+            "chunk_cpus": cfg["chunk_cpus"],
+            "max_lease_cpus": cfg["max_lease_cpus"],
+            "idle_timeout_s": cfg["idle_timeout_s"],
+            "walltime": cfg["walltime"],
+            "lease_start_timeout_s": cfg["lease_start_timeout_s"],
+            "agent_python": cfg["agent_python"],
+        }
+
+        try:
+            ok, resp, err = _invoke_broker(
+                node,
+                resolved_lease_root,
+                cfg["slurm_bin_dir"],
+                ["launch"],
+                payload=broker_payload,
+                timeout=cfg["lease_start_timeout_s"] + 25,
+                run_on=deps.run_on,
+                deploy_cache=_SHARED_DEPLOY_CACHE,
+                deploy_lock=_SHARED_DEPLOY_LOCK,
+            )
+            received_at = deps.now()
+        except subprocess.TimeoutExpired:
+            return False, f"slurm lease launch timed out on {node}"
+        except Exception as exc:
+            return False, f"slurm lease launch error on {node}: {str(exc)[:200]}"
+
+        if not ok or not resp.get("ok"):
+            return False, str(resp.get("error") or err or "slurm lease launch failed")
+
+        pid = int(resp.get("pid") or 0)
+        if pid <= 0:
+            return False, f"slurm lease launch returned invalid pid: {resp}"
+
+        task["remote_pids"] = [pid]
+        task["process_group"] = int(resp.get("pgid") or pid)
+        start_ticks = resp.get("start_ticks")
+        if start_ticks and int(start_ticks) > 0:
+            task["remote_pid_start_ticks"] = {str(pid): int(start_ticks)}
+        else:
+            task.pop("remote_pid_start_ticks", None)
+        task["exit_status_path"] = status_path
+        task["exit_status_token"] = launch_token
+        task["log_path"] = log_path
+        task["status"] = "running"
+        task["started_at"] = received_at
+        remote_started = resp.get("started_at")
+        remote_now = resp.get("remote_now")
+        if remote_started is not None and remote_now is not None:
+            try:
+                offset = received_at - float(remote_now)
+                task["remote_clock_offset_s"] = round(offset, 6)
+                task["remote_started_at"] = float(remote_started)
+                task["started_at"] = float(remote_started) + offset
+            except (TypeError, ValueError):
+                pass
+        task["lease_id"] = str(resp.get("lease_id") or "")
+        task["lease_slurm_job_id"] = str(resp.get("slurm_job_id") or "")
+        task["lease_task_key"] = task_key
+        task["lease_client_id"] = client_id
+        deps.remember_last_placement(task)
+        deps.set_current_usage(task, 0, 0, 0.0)
+        return True, f"lease={task['lease_id']} slurm_job={task['lease_slurm_job_id']} pid={pid}"
+
+    def batch_probe(self, state: dict) -> dict:
+        deps = self.deps
+        groups: dict[tuple[str, str], tuple[str, list[dict]]] = {}
+        for task in state.get("tasks", []):
+            if task.get("status") != "running":
+                continue
+            node = str(task.get("node") or "")
+            if not (task.get("lease_id") or node_uses_slurm_lease(node, deps.node_configs)):
+                continue
+            cfg = lease_settings_for_node(node, deps.node_configs)
+            gkey = (cfg["lease_root"], cfg["slurm_bin_dir"])
+            if gkey not in groups:
+                groups[gkey] = (node, [])
+            groups[gkey][1].append(task)
+
+        merged: dict = {}
+        for (lease_root, slurm_bin_dir), (rep_node, tasks) in groups.items():
+            specs = [
+                {
+                    "task_id": str(t["id"]),
+                    "task_key": str(t.get("lease_task_key") or ""),
+                    "lease_id": str(t.get("lease_id") or ""),
+                    "lease_slurm_job_id": str(t.get("lease_slurm_job_id") or ""),
+                    "exit_status_path": str(t.get("exit_status_path") or ""),
+                    "exit_status_token": str(t.get("exit_status_token") or ""),
+                }
+                for t in tasks
+            ]
+            try:
+                ok, resp, err = _invoke_broker(
+                    rep_node,
+                    lease_root,
+                    slurm_bin_dir,
+                    ["task-probe"],
+                    payload={"tasks": specs},
+                    timeout=max(15, int(deps.running_probe_timeout_s or 30)),
+                    run_on=deps.run_on,
+                    deploy_cache=_SHARED_DEPLOY_CACHE,
+                    deploy_lock=_SHARED_DEPLOY_LOCK,
+                )
+            except Exception as exc:
+                ok, resp, err = False, {}, str(exc)
+
+            if not ok or not resp.get("ok"):
+                msg = err or str(resp.get("error") or "slurm lease task-probe failed")
+                for t in tasks:
+                    merged[t["id"]] = {
+                        "state": "unknown",
+                        "alive_pids": [],
+                        "vram_mb": 0,
+                        "ram_mb": 0,
+                        "pcpu": 0.0,
+                        "error": msg[:200],
+                    }
+                continue
+
+            rows = resp.get("results") or {}
+            for t in tasks:
+                tid = str(t["id"])
+                row = rows.get(tid)
+                if not isinstance(row, dict):
+                    merged[tid] = {
+                        "state": "unknown",
+                        "alive_pids": [],
+                        "vram_mb": 0,
+                        "ram_mb": 0,
+                        "pcpu": 0.0,
+                        "error": "missing task-probe result from lease broker",
+                    }
+                    continue
+                entry = {
+                    "state": str(row.get("state") or "unknown"),
+                    "alive_pids": list(row.get("alive_pids") or []),
+                    "vram_mb": int(row.get("vram_mb") or 0),
+                    "ram_mb": int(row.get("ram_mb") or 0),
+                    "pcpu": float(row.get("pcpu") or 0.0),
+                }
+                if row.get("exit_status"):
+                    entry["exit_status"] = row["exit_status"]
+                if row.get("pid_identity_mismatch"):
+                    entry["pid_identity_mismatch"] = True
+                if row.get("error"):
+                    entry["error"] = str(row["error"])
+                merged[tid] = entry
+        return merged
+
+    def kill(self, task: dict, timeout: int = 15) -> tuple[bool, str]:
+        tid = str(task.get("id") or "")
+        res = self.kill_many([task], timeout=timeout)
+        return res.get(tid, (False, "no kill result returned"))
+
+    def kill_many(self, tasks: list[dict], timeout: int = 15) -> dict[str, tuple[bool, str]]:
+        deps = self.deps
+        groups: dict[tuple[str, str], tuple[str, list[dict]]] = {}
+        for task in tasks:
+            tid = str(task.get("id") or "")
+            if not tid:
+                continue
+            node = str(task.get("node") or "")
+            cfg = lease_settings_for_node(node, deps.node_configs)
+            gkey = (cfg["lease_root"], cfg["slurm_bin_dir"])
+            if gkey not in groups:
+                groups[gkey] = (node, [])
+            groups[gkey][1].append(task)
+
+        out: dict[str, tuple[bool, str]] = {}
+        for (lease_root, slurm_bin_dir), (rep_node, group_tasks) in groups.items():
+            specs = [
+                {
+                    "task_id": str(t["id"]),
+                    "task_key": str(t.get("lease_task_key") or ""),
+                    "lease_id": str(t.get("lease_id") or ""),
+                    "lease_slurm_job_id": str(t.get("lease_slurm_job_id") or ""),
+                    "pgids": deps.task_process_groups(t),
+                    "pids": deps.task_pids(t),
+                    "timeout": timeout,
+                }
+                for t in group_tasks
+            ]
+            try:
+                ok, resp, err = _invoke_broker(
+                    rep_node,
+                    lease_root,
+                    slurm_bin_dir,
+                    ["kill"],
+                    payload={"tasks": specs},
+                    timeout=max(20, int(timeout) + 10),
+                    run_on=deps.run_on,
+                    deploy_cache=_SHARED_DEPLOY_CACHE,
+                    deploy_lock=_SHARED_DEPLOY_LOCK,
+                )
+            except Exception as exc:
+                ok, resp, err = False, {}, str(exc)
+
+            if not ok or not resp.get("ok"):
+                msg = err or str(resp.get("error") or "slurm lease kill failed")
+                for t in group_tasks:
+                    out[str(t["id"])] = (False, msg[:200])
+                continue
+            rows = resp.get("results") or {}
+            for t in group_tasks:
+                tid = str(t["id"])
+                row = rows.get(tid) or {}
+                if row.get("ok"):
+                    out[tid] = (True, str(row.get("message") or "killed"))
+                else:
+                    out[tid] = (False, str(row.get("error") or "lease kill failed"))
+        return out

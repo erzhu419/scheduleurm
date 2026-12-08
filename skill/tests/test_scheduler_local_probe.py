@@ -367,6 +367,20 @@ def test_probe_command_reads_exit_status_and_checks_pid_start_ticks():
     assert cmd.index("/proc/12345/stat") < cmd.index("'/tmp/a status'")
 
 
+def test_batch_probe_preserves_legacy_liveness_when_a_tagged_record_shares_pid():
+    calls = []
+    tagged = dict(_task("tagged", pids=[100]), remote_pid_start_ticks={"100": 777})
+    legacy = _task("legacy", pids=[100])
+    output = "M\ttagged\t100\nA100\n===VRAM===\n===PSALL===\n"
+    result = local_backend_batch_probe(
+        {"tasks": [tagged, legacy]}, deps=_deps(calls=calls, outputs={"n1": (0, output, "")}),
+    )
+    assert len(calls) == 1
+    assert 'print "A100"' in calls[0][1]
+    assert result["tagged"]["state"] == "dead"
+    assert result["legacy"]["state"] == "alive"
+
+
 def test_batch_probe_chunks_high_fanout_node_before_ssh_argument_limit():
     calls = []
     tasks = []

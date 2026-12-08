@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
-import fcntl
+try:
+    from scheduler_file_lock import LOCK_EX, LOCK_NB, LOCK_SH, LOCK_UN, flock
+except ModuleNotFoundError:
+    from ..scheduler_file_lock import LOCK_EX, LOCK_NB, LOCK_SH, LOCK_UN, flock
 import json
 import os
 import sys
@@ -85,15 +88,15 @@ def file_lock(
 ):
     path = _ensure_lock_file(lock_file, log_dir)
     f = open(path, "r+")
-    op = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+    op = LOCK_SH if shared else LOCK_EX
     timeout = lock_timeout_value(timeout_s)
     start = time.time()
     if timeout is None:
-        fcntl.flock(f, op)
+        flock(f, op)
     else:
         while True:
             try:
-                fcntl.flock(f, op | fcntl.LOCK_NB)
+                flock(f, op | LOCK_NB)
                 break
             except BlockingIOError:
                 if time.time() - start >= timeout:
@@ -117,7 +120,7 @@ def file_lock(
         raise
     finally:
         hold_s = time.time() - acquired_at
-        fcntl.flock(f, fcntl.LOCK_UN)
+        flock(f, LOCK_UN)
         f.close()
         log_lock_delay(
             log_dir=log_dir,
@@ -212,7 +215,7 @@ def counting_file_lock(
             path.touch()
             f = open(path, "r+")
             try:
-                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                flock(f, LOCK_EX | LOCK_NB)
                 handle = f
                 slot_idx = idx
                 break
@@ -245,7 +248,7 @@ def counting_file_lock(
     finally:
         hold_s = time.time() - acquired_at
         try:
-            fcntl.flock(handle, fcntl.LOCK_UN)
+            flock(handle, LOCK_UN)
         finally:
             handle.close()
         log_lock_delay(

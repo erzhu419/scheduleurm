@@ -5,6 +5,7 @@ import pytest
 from skill.scheduler_watcher_state import (
     initial_watcher_state,
     live_watcher_pid,
+    pid_cmdline_is_watcher,
     plan_watcher_tick,
 )
 
@@ -60,6 +61,46 @@ def test_live_watcher_pid_propagates_probe_errors():
 
     with pytest.raises(TypeError, match="bad pid"):
         live_watcher_pid({"pid": "bad"}, pid_alive=boom)
+
+
+def test_live_watcher_pid_ignores_reused_non_watcher_pid():
+    assert live_watcher_pid(
+        {"pid": 367},
+        pid_alive=lambda _pid: True,
+        is_watcher_pid=lambda _pid: False,
+    ) is None
+    assert live_watcher_pid(
+        {"pid": 367},
+        pid_alive=lambda _pid: True,
+        is_watcher_pid=lambda _pid: True,
+    ) == 367
+    assert live_watcher_pid(
+        {"pid": 367},
+        pid_alive=lambda _pid: True,
+        is_watcher_pid=lambda _pid: None,
+    ) == 367
+
+
+def test_pid_cmdline_is_watcher_distinguishes_watcher_from_reused_pids(tmp_path):
+    proc_root = tmp_path / "proc"
+    (proc_root / "367").mkdir(parents=True)
+    (proc_root / "367" / "cmdline").write_bytes(
+        b"/usr/bin/python3\x00/home/u/web-md-relay/daemon.py\x00"
+    )
+    (proc_root / "400").mkdir()
+    (proc_root / "400" / "cmdline").write_bytes(
+        b"/usr/bin/python3\x00/home/u/scheduleurm/skill/scheduler.py\x00watch\x00--interval\x0060\x00"
+    )
+    (proc_root / "401").mkdir()
+    (proc_root / "401" / "cmdline").write_bytes(
+        b"/usr/bin/python3\x00/home/u/scheduleurm/skill/scheduler.py\x00tui\x00"
+    )
+
+    assert pid_cmdline_is_watcher(367, proc_root=proc_root) is False
+    assert pid_cmdline_is_watcher(400, proc_root=proc_root) is True
+    assert pid_cmdline_is_watcher(401, proc_root=proc_root) is False
+    assert pid_cmdline_is_watcher(999, proc_root=proc_root) is False
+    assert pid_cmdline_is_watcher(400, proc_root=tmp_path / "missing_proc") is None
 
 
 def test_plan_watcher_tick_initial_state_emits_both_periodic_events():

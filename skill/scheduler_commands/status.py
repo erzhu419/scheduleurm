@@ -58,6 +58,7 @@ class StatusCommandDeps:
     format_task_ram_usage: Callable[[dict], str]
     format_task_eta: Callable[[dict], str]
     format_task_owner: Callable[[dict], str]
+    load_node_probe_cache: Callable[[], dict] | None = None
 
 
 def parse_status_filter_ids(raw_ids) -> set[str]:
@@ -164,8 +165,13 @@ def cmd_status(args, *, deps: StatusCommandDeps) -> None:
     print("=== nodes ===")
     node_loads = deps.compute_node_load_seconds(state)
     if readonly:
-        nodes = []
-        print("  (readonly: node telemetry/probe skipped)")
+        nodes = list(deps.load_node_probe_cache().values()) if deps.load_node_probe_cache else []
+        if nodes and nodes[0].get("probe_cache_ts") is not None:
+            cached = nodes[0]
+            sampled = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(cached["probe_cache_ts"]))
+            print(f"  (readonly cached telemetry: sampled {sampled} local; age {cached.get('probe_cache_age_s', '?')}s)")
+        else:
+            print("  (readonly: node telemetry/probe skipped)")
     else:
         nodes = deps.probe_all()
         deps.apply_cpu_slot_accounting_to_nodes(state, nodes)

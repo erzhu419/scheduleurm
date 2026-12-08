@@ -34,7 +34,7 @@ SCHED = os.environ.get(
     "SCHEDULER_PY",
     str(Path(__file__).resolve().parents[1] / "scheduler.py"),
 )
-QUEUE = Path.home() / ".claude" / "scheduler" / "queue.json"
+QUEUE = Path(os.environ.get("SCHEDULEURM_STATE_DIR") or Path.home() / ".claude" / "scheduler").expanduser() / "queue.json"
 
 mcp = FastMCP("scheduler")
 
@@ -44,6 +44,7 @@ def _run(args: list[str], timeout: int = 60) -> dict:
     try:
         r = subprocess.run(
             [sys.executable, SCHED, *args],
+            stdin=subprocess.DEVNULL,
             capture_output=True, text=True, timeout=timeout,
         )
         return {

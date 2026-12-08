@@ -68,6 +68,10 @@ def _revert_stale_launch(task: dict, *, age: float, deps: StaleLaunchRecoveryDep
         "remote_pids",
         "alive_pids",
         "process_group",
+        "lease_id",
+        "lease_slurm_job_id",
+        "lease_task_key",
+        "lease_client_id",
     ):
         task.pop(key, None)
 

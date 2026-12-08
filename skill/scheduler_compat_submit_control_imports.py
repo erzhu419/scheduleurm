@@ -65,6 +65,7 @@ from scheduler_submit.policy import (
 from scheduler_task.identity import (
     TaskIdentityDeps as _TaskIdentityDeps,
     active_or_unsynced_result_status as _active_or_unsynced_result_status_impl,
+    collect_dispatch_artifact_probes as _collect_dispatch_artifact_probes_impl,
     conflict_path_key as _conflict_path_key_impl,
     legacy_external_state_is_terminal as _legacy_external_state_is_terminal_impl,
     local_launch_transport_alive as _local_launch_transport_alive_impl,

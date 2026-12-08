@@ -40,7 +40,7 @@ def test_run_watch_state_phase_preserves_watcher_state_side_effects(defer_eta_re
     def build_crash_payload(task, _state, _nodes):
         return {"id": task["id"], "kind": "oom" if task["id"] == "crash" else "other"}
 
-    def do_dispatch(_state, _nodes, defer_launches=False, max_queued=None):
+    def do_dispatch(_state, _nodes, defer_launches=False, max_queued=None, **kwargs):
         assert defer_launches is True
         assert max_queued == 80
         return (
@@ -154,7 +154,7 @@ def test_run_watch_state_phase_requeues_oom_flipped_tasks_and_notifies():
         is_oom_like_forensics=lambda _payload: False,
         enforce_post_dispatch_thresholds=lambda _state, _nodes: [],
         reserve_inflight_vram=lambda _state, _nodes: None,
-        do_dispatch=lambda _state, _nodes, defer_launches=False, max_queued=None: ([], 0),
+        do_dispatch=lambda _state, _nodes, **kwargs: ([], 0),
         reconcile_external_tasks=lambda _state, probe_data=None: [],
         archive_terminal_tasks=lambda _state: 0,
         detect_batch_completions=lambda _state, _ids: [],
@@ -227,7 +227,7 @@ def test_run_watch_state_phase_ignores_deferred_crash_requeue_as_terminal():
         is_oom_like_forensics=lambda _payload: False,
         enforce_post_dispatch_thresholds=lambda _state, _nodes: [],
         reserve_inflight_vram=lambda _state, _nodes: None,
-        do_dispatch=lambda _state, _nodes, defer_launches=False, max_queued=None: ([], 0),
+        do_dispatch=lambda _state, _nodes, **kwargs: ([], 0),
         reconcile_external_tasks=lambda _state, probe_data=None: [],
         archive_terminal_tasks=lambda _state: 0,
         detect_batch_completions=lambda _state, _ids: [],

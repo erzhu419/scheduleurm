@@ -44,11 +44,10 @@ def _expected_start_ticks(task: dict, pid: int) -> int | None:
 
 def _build_control_checks(
     task_specs: list[tuple[dict, list[int]]],
-    all_pids: list[int],
 ) -> str:
     status_checks = []
     identity_checks = []
-    legacy_pids = set(all_pids)
+    legacy_pids = set()
     for task, pids in task_specs:
         task_id = str(task.get("id") or "")
         status_path = str(task.get("exit_status_path") or "")
@@ -62,8 +61,8 @@ def _build_control_checks(
         for pid in pids:
             expected = _expected_start_ticks(task, pid)
             if expected is None:
+                legacy_pids.add(pid)
                 continue
-            legacy_pids.discard(pid)
             identity_checks.append(
                 f"if kill -0 {pid} 2>/dev/null; then "
                 f"st=$(awk '/^State:/{{print $2; exit}}' /proc/{pid}/status 2>/dev/null); "
@@ -97,7 +96,7 @@ def _probe_node(
     all_pids: list[int],
     deps: LocalBatchProbeDeps,
 ):
-    control_checks = _build_control_checks(task_specs, all_pids)
+    control_checks = _build_control_checks(task_specs)
     info = deps.node_configs.get(node, {})
     nvidia_smi = shlex.quote(str(info.get("nvidia_smi_path") or info.get("nvidia_smi") or "nvidia-smi"))
     cmd = (
@@ -137,8 +136,7 @@ def _partition_node_tasks(
     current: list[tuple[dict, list[int]]] = []
     for spec in task_specs:
         candidate = current + [spec]
-        candidate_pids = sorted({pid for _, pids in candidate for pid in pids})
-        control_checks = _build_control_checks(candidate, candidate_pids)
+        control_checks = _build_control_checks(candidate)
         if current and len(control_checks.encode("utf-8")) > MAX_LOCAL_PROBE_SHELL_BYTES:
             batches.append(current)
             current = [spec]

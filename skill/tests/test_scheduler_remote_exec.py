@@ -18,7 +18,11 @@ from skill.scheduler_remote_exec import (
     ssh_base_args_with_proxy,
     select_proxy_jump,
 )
-from skill.scheduler_remote.subprocess import run_ssh_subprocess
+from skill.scheduler_remote.subprocess import (
+    evict_hung_control_sockets,
+    run_ssh_subprocess,
+    ssh_control_socket_paths,
+)
 
 
 class _Proc:
@@ -88,7 +92,7 @@ def _deps(*, nodes=None, calls=None, proc_factory=None):
         subprocess_check_output=lambda *args, **kwargs: "",
         kill=lambda *args, **kwargs: None,
         now=lambda: 100.0,
-        expanduser=lambda path: path.replace("~", "/home/researcher"),
+        expanduser=lambda path: path.replace("~", "/home/test"),
     )
 
 
@@ -104,7 +108,7 @@ def test_ssh_base_args_with_proxy_builds_unattended_transport():
     assert "ConnectTimeout=8" in args
     assert "BatchMode=yes" in args
     assert "ControlMaster=no" in args
-    assert ["-i", "/home/researcher/.ssh/sched"] == args[args.index("-i"):args.index("-i") + 2]
+    assert ["-i", "/home/test/.ssh/sched"] == args[args.index("-i"):args.index("-i") + 2]
     assert ["-p", "2201"] == args[args.index("-p"):args.index("-p") + 2]
     assert any(str(arg).startswith("ProxyCommand=ssh ") for arg in args)
     assert any("ProxyCommand=ssh -o ConnectTimeout=8 " in str(arg) for arg in args)
@@ -388,3 +392,77 @@ def test_direct_linux_preflight_timeout_is_reused_by_run_on():
     assert rc == 255
     assert "ssh login route down" in err
     assert sum(call[0] == "popen" for call in calls) == 1
+
+
+def test_ssh_control_socket_paths_resolves_outer_and_jump_scheduleurm_sockets():
+    args = [
+        "ssh",
+        "-n",
+        "-o", "ControlMaster=auto",
+        "-o", "ControlPath=~/.ssh/scheduleurm-%r@%h-%p-gpu_a",
+        "-o", "ProxyCommand=ssh -o ControlMaster=auto -o ControlPath=~/.ssh/scheduleurm-jump-gpu_a -W %h:%p gpu_a",
+        "hpcuser@198.51.100.16",
+        "true",
+    ]
+    paths = ssh_control_socket_paths(args, expanduser=lambda p: p.replace("~", "/home/test"))
+    assert paths == [
+        "/home/test/.ssh/scheduleurm-hpcuser@198.51.100.16-22-gpu_a",
+        "/home/test/.ssh/scheduleurm-jump-gpu_a",
+    ]
+
+    non_sched = [
+        "ssh", "-o", "ControlPath=~/.ssh/cm-%r@%h:%p", "user@host", "true",
+    ]
+    assert ssh_control_socket_paths(non_sched, expanduser=lambda p: p.replace("~", "/home/test")) == []
+
+
+def test_timed_out_ssh_evicts_hung_mux_but_keeps_healthy_mux(tmp_path):
+    outer_sock = tmp_path / "scheduleurm-hpcuser@198.51.100.16-22-gpu_a"
+    jump_sock = tmp_path / "scheduleurm-jump-gpu_a"
+    outer_sock.write_text("")
+    jump_sock.write_text("")
+    killed = []
+
+    class TimeoutProc(_Proc):
+        def __init__(self):
+            super().__init__()
+            self.calls = 0
+
+        def communicate(self, input=None, timeout=None):
+            self.calls += 1
+            if self.calls == 1:
+                raise subprocess.TimeoutExpired(["ssh"], timeout)
+            return "", ""
+
+    def fake_run(cmd, **kwargs):
+        if str(outer_sock) in cmd:
+            raise subprocess.TimeoutExpired(cmd, kwargs.get("timeout", 2.0))
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    ps_output = (
+        f"1142650 ssh: {outer_sock} [mux]\n"
+        f"1230566 ssh: {jump_sock} [mux]\n"
+        f"9999999 python3 something_else.py {outer_sock}\n"
+    )
+    deps = replace(
+        _deps(proc_factory=lambda *a, **k: TimeoutProc()),
+        subprocess_run=fake_run,
+        subprocess_check_output=lambda *a, **k: ps_output,
+        kill=lambda pid, sig: killed.append((pid, sig)),
+        expanduser=lambda p: p,
+    )
+    ssh_args = [
+        "ssh",
+        "-o", "ControlMaster=auto",
+        "-o", f"ControlPath={outer_sock}",
+        "-o", f"ProxyCommand=ssh -o ControlMaster=auto -o ControlPath={jump_sock} -W %h:%p gpu_a",
+        "hpcuser@198.51.100.16",
+        "true",
+    ]
+
+    with pytest.raises(subprocess.TimeoutExpired):
+        run_ssh_subprocess(ssh_args, timeout=0.01, capture_output=True, text=True, deps=deps)
+
+    assert killed == [(1142650, 9)]
+    assert not outer_sock.exists()
+    assert jump_sock.exists()

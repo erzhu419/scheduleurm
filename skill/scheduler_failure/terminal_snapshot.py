@@ -49,6 +49,7 @@ def terminal_diagnostics_snapshot_outside_lock(
     probed_task_ids: Optional[set],
     purpose: str = "terminal-diagnostics",
     *,
+    snapshot: dict | None = None,
     deps: TerminalDiagnosticsSnapshotDeps,
 ) -> dict:
     """Precompute slow terminal log diagnostics without holding the writer lock."""
@@ -65,14 +66,15 @@ def terminal_diagnostics_snapshot_outside_lock(
     if not candidate_ids:
         return {}
     try:
-        with deps.state_lock(shared=True, purpose=f"{purpose}:snapshot"):
-            snapshot = deps.load_state()
-            tasks = [
-                copy.deepcopy(t)
-                for t in snapshot.get("tasks", [])
-                if t.get("status") == "running"
-                and str(t.get("id") or "") in candidate_ids
-            ]
+        if snapshot is None:
+            with deps.state_lock(shared=True, purpose=f"{purpose}:snapshot"):
+                snapshot = deps.load_state()
+        tasks = [
+            copy.deepcopy(t)
+            for t in snapshot.get("tasks", [])
+            if t.get("status") == "running"
+            and str(t.get("id") or "") in candidate_ids
+        ]
     except Exception as e:
         deps.notify(
             "terminal_diagnostics_snapshot_error",

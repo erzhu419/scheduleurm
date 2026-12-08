@@ -4,6 +4,7 @@ import os
 import re
 import shlex
 import subprocess
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -19,7 +20,7 @@ class CodeTarStagingDeps:
     getpid: Callable[[], int] = os.getpid
     now: Callable[[], float] = time.time
     run_subprocess: Callable[..., Any] = subprocess.run
-    tmp_dir: str = "/tmp"
+    tmp_dir: str = tempfile.gettempdir()
 
 
 def stage_code_tar_for_launch(
@@ -70,7 +71,7 @@ def stage_code_tar_for_launch(
         f"{deps.getpid()}_{int(float(deps.now()) * 1_000_000_000)}_"
         f"{task_token}"
     )
-    local_tar = f"{deps.tmp_dir.rstrip('/')}/scheduleurm_{target_node}_code_{stamp}.tar"
+    local_tar = str(Path(deps.tmp_dir) / f"scheduleurm_{target_node}_code_{stamp}.tar")
     remote_tar = f"{remote_cwd.rstrip('/')}/.scheduleurm_code_stage_{stamp}.tar"
     tar_args = [
         "tar", "-cf", local_tar,
@@ -89,7 +90,8 @@ def stage_code_tar_for_launch(
         base = deps.ssh_base_args(target_node)
         if not base or base[0] != "ssh" or len(base) < 2:
             return False, f"cannot build scp transport for {target_node}"
-        scp_args = ["scp"] + base[1:-1] + [local_tar, f"{base[-1]}:{remote_tar}"]
+        scp_options = ["-P" if arg == "-p" else arg for arg in base[1:-1]]
+        scp_args = ["scp"] + scp_options + [local_tar, f"{base[-1]}:{remote_tar}"]
         result = deps.run_subprocess(scp_args, capture_output=True, text=True, timeout=120)
         if result.returncode != 0:
             return False, f"code_tar scp rc={result.returncode}: {(result.stderr or '').strip()[:200]}"

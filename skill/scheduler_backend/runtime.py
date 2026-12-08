@@ -12,6 +12,7 @@ class BackendRuntime:
     LegacyExternalBackend: type
     HybridBackend: type
     backend: Any
+    SlurmLeaseBackend: Optional[type] = None
 
 
 def build_backend_runtime(
@@ -25,6 +26,8 @@ def build_backend_runtime(
     local_deps_factory: Callable[[], Any],
     hybrid_deps_factory: Callable[[], Any],
     legacy_external_message: Callable[[], str],
+    slurm_lease_backend_impl: Optional[type] = None,
+    slurm_lease_deps_factory: Optional[Callable[[], Any]] = None,
 ) -> BackendRuntime:
     """Build scheduler backend classes while keeping scheduler.py as wiring only."""
 
@@ -48,6 +51,14 @@ def build_backend_runtime(
         def __init__(self):
             super().__init__(hybrid_deps_factory)
 
+    SlurmLeaseBackendCls = None
+    if slurm_lease_backend_impl is not None and slurm_lease_deps_factory is not None:
+        class SlurmLeaseBackend(slurm_lease_backend_impl, backend_base):
+            def __init__(self):
+                super().__init__(slurm_lease_deps_factory)
+        SlurmLeaseBackend.__module__ = "scheduler"
+        SlurmLeaseBackendCls = SlurmLeaseBackend
+
     # Make reprs, tracebacks, and user-facing introspection match the historical
     # scheduler.py classes even though the implementation now lives here.
     for cls in (WindowsBackend, LocalBackend, LegacyExternalBackend, HybridBackend):
@@ -60,4 +71,5 @@ def build_backend_runtime(
         LegacyExternalBackend=LegacyExternalBackend,
         HybridBackend=HybridBackend,
         backend=HybridBackend(),
+        SlurmLeaseBackend=SlurmLeaseBackendCls,
     )

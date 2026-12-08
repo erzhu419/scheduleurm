@@ -58,10 +58,10 @@ class RemoteExecDeps:
     expanduser: Callable[[str], str] = os.path.expanduser
     pipe: Any = subprocess.PIPE
     devnull: Any = subprocess.DEVNULL
-    sigkill: int = signal.SIGKILL
+    sigkill: int = getattr(signal, "SIGKILL", signal.SIGTERM)
     sigterm: int = signal.SIGTERM
     route_probe_max_workers: int = 2
-    transport_guard: Callable = lambda _args: nullcontext()
+    transport_guard: Callable = lambda _args, wait_s=60: nullcontext()
     transport_load: Callable[[str], int] = lambda _route: 0
 
 
@@ -125,7 +125,7 @@ def ssh_base_args_with_proxy(
     host = info["host"]
     is_jump = any(node in configured_proxy_jumps(config)
                   for config in deps.node_configs.values())
-    disable_mux = bool(deps.ssh_disable_mux or info.get("disable_control_master"))
+    disable_mux = bool(os.name == "nt" or deps.ssh_disable_mux or info.get("disable_control_master"))
     connect_timeout = max(1, int(deps.ssh_login_preflight_timeout_s or 5))
     args = [
         "ssh",
@@ -186,6 +186,7 @@ def remote_bash_command_for_node(
     *,
     deps: RemoteExecDeps,
     timeout: Optional[int] = None,
+    forward_stdin: bool = False,
 ) -> str:
     node = deps.canonical_node_name(node)
     info = deps.node_configs.get(node, {}) or {}
@@ -198,7 +199,9 @@ def remote_bash_command_for_node(
         inner = f"su {shlex.quote(run_as)} -s /bin/bash -c {shlex.quote(inner)}"
     ssh_bin = str(info.get("sudo_ssh_bin") or "/usr/bin/ssh")
     inner_ssh_args = [ssh_bin, inner_host, inner]
-    sudo_cmd = "sudo -n " + " ".join(shlex.quote(arg) for arg in inner_ssh_args) + " </dev/null"
+    sudo_cmd = "sudo -n " + " ".join(shlex.quote(arg) for arg in inner_ssh_args)
+    if not forward_stdin:
+        sudo_cmd += " </dev/null"
     try:
         remote_timeout = max(1, int(timeout) - 1) if timeout else 0
     except Exception:
@@ -323,7 +326,10 @@ def probe_all_route_failures(*, deps: RemoteExecDeps) -> dict:
         if not key:
             continue
         cur = reps.get(key)
-        if cur is None:
+        if cur is None or (
+            (deps.node_configs.get(cur) or {}).get("sudo_ssh_host")
+            and not (info or {}).get("sudo_ssh_host")
+        ):
             reps[key] = name
     def probe_route(item):
         key, name = item
@@ -365,7 +371,8 @@ def probe_all_route_failures(*, deps: RemoteExecDeps) -> dict:
     return failures
 
 
-def select_proxy_jump(node: str, *, deps: RemoteExecDeps) -> Optional[str]:
+def select_proxy_jump(node: str, *, deps: RemoteExecDeps, timeout=None) -> Optional[str]:
+    deadline = None if timeout is None else time.monotonic() + timeout
     node = deps.canonical_node_name(node)
     info = deps.node_configs.get(node, {}) or {}
     jumps = configured_proxy_jumps(info)
@@ -391,8 +398,11 @@ def select_proxy_jump(node: str, *, deps: RemoteExecDeps) -> Optional[str]:
             return jump
     waiting = None
     for jump in sorted(jumps, key=lambda jump: loads[jump]):
+        remaining = 8 if deadline is None else min(8, deadline - time.monotonic())
+        if remaining <= 0:
+            break
         try:
-            healthy = probe_ssh_proxy_jump(node, jump, deps=deps)
+            healthy = probe_ssh_proxy_jump(node, jump, deps=deps, timeout=remaining)
         except TransportBusy as exc:
             waiting = exc
             continue
@@ -409,13 +419,13 @@ def select_proxy_jump(node: str, *, deps: RemoteExecDeps) -> Optional[str]:
     return jumps[0]
 
 
-def ssh_base_arg_variants(node: str, *, deps: RemoteExecDeps) -> list:
+def ssh_base_arg_variants(node: str, *, deps: RemoteExecDeps, timeout=None) -> list:
     node = deps.canonical_node_name(node)
     info = deps.node_configs.get(node, {}) or {}
     jumps = configured_proxy_jumps(info)
     if not jumps:
         return [ssh_base_args_with_proxy(node, None, deps=deps)]
-    selected = select_proxy_jump(node, deps=deps)
+    selected = select_proxy_jump(node, deps=deps, timeout=timeout)
     ordered = []
     for jump in [selected] + jumps:
         if jump and jump not in ordered:
@@ -432,9 +442,9 @@ def ssh_no_stdin_args(node: str, *, deps: RemoteExecDeps) -> list:
     return args[:1] + ["-n"] + args[1:]
 
 
-def ssh_no_stdin_arg_variants(node: str, *, deps: RemoteExecDeps) -> list:
+def ssh_no_stdin_arg_variants(node: str, *, deps: RemoteExecDeps, timeout=None) -> list:
     variants = []
-    for args in ssh_base_arg_variants(node, deps=deps):
+    for args in ssh_base_arg_variants(node, deps=deps, timeout=timeout):
         variants.append(args[:1] + ["-n"] + args[1:])
     return variants
 
@@ -448,13 +458,15 @@ def run_windows_ps(
     check=True,
     input_data: bytes | None = None,
 ):
+    node = deps.canonical_node_name(node)
     retired_reason = retired_node_reason(node, deps=deps)
     if retired_reason:
         if check:
             raise RuntimeError(retired_reason)
         return 255, "", retired_reason
     encoded = base64.b64encode((ps_script or "").encode("utf-16le")).decode("ascii")
-    base_cmd = ssh_base_args(node, deps=deps) + [
+    local = deps.node_configs[node].get("host") is None
+    base_cmd = ([] if local else ssh_base_args(node, deps=deps)) + [
         "powershell",
         "-NoProfile",
         "-NonInteractive",
@@ -523,6 +535,7 @@ def run_on(
             text=True,
         )
     else:
+        deadline = None if timeout is None else time.monotonic() + timeout
         cached_failure = cached_outer_route_failure(node, deps=deps)
         if cached_failure:
             err = f"ssh login route down: {cached_failure}"
@@ -531,23 +544,43 @@ def run_on(
             return 255, "", err
         remote_cmd = remote_bash_command_for_node(node, shell_cmd, deps=deps, timeout=timeout)
         proc = None
-        variants = ssh_no_stdin_arg_variants(node, deps=deps)
+        variants = ssh_no_stdin_arg_variants(
+            node, deps=deps,
+            timeout=None if deadline is None else max(0, deadline - time.monotonic()),
+        )
         for idx, ssh_args in enumerate(variants):
+            remaining = None if deadline is None else deadline - time.monotonic()
+            if remaining is not None and remaining <= 0:
+                raise subprocess.TimeoutExpired(ssh_args + [remote_cmd], timeout)
+            command = remote_cmd
+            script_input = None
+            if (
+                os.name == "nt"
+                and len(subprocess.list2cmdline(ssh_args + [command]).encode("utf-16-le")) // 2 >= 32767
+            ):
+                # Nested quoting or large base64 payloads (e.g. Slurm lease script
+                # deploy) exceed Windows CreateProcess's 32767-char limit.
+                command = remote_bash_command_for_node(
+                    node, "bash -s", deps=deps, timeout=timeout, forward_stdin=True,
+                )
+                ssh_args = [arg for arg in ssh_args if arg != "-n"]
+                script_input = shell_cmd
             try:
                 proc = run_ssh_subprocess(
-                    ssh_args + [remote_cmd],
+                    ssh_args + [command],
+                    input=script_input,
                     capture_output=True,
-                    timeout=timeout,
+                    timeout=remaining,
                     text=True,
                     deps=deps,
                 )
             except TransportBusy:
-                if idx + 1 < len(variants):
+                if idx + 1 < len(variants) and (deadline is None or time.monotonic() < deadline):
                     continue
                 raise
             except subprocess.TimeoutExpired:
                 deps.ssh_proxy_jump_cache.pop(node, None)
-                if idx + 1 < len(variants):
+                if idx + 1 < len(variants) and (deadline is None or time.monotonic() < deadline):
                     continue
                 raise
             if proc.returncode == 255 and idx + 1 < len(variants):

@@ -82,7 +82,10 @@ for name in os.listdir("/proc"):
         )
     )
 '''
-    return "python -c " + shlex.quote(script)
+    return (
+        '_scheduleurm_python=$(command -v python3 || command -v python) || exit 127; '
+        '"$_scheduleurm_python" -c ' + shlex.quote(script)
+    )
 
 
 def adopt_live_local_pid_rows(

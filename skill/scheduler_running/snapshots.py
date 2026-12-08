@@ -66,6 +66,30 @@ class UpdateRunningTasksDeps:
     refresh_eta_from_logs: Callable[..., Any]
 
 
+def pending_terminal_retries(snapshot: dict) -> dict:
+    # Preserve the backend exit status when only terminal diagnosis is due.
+    return {
+        str(task["id"]): {
+            "state": "dead",
+            "alive_pids": [],
+            "vram_mb": 0,
+            "ram_mb": 0,
+            "pcpu": 0.0,
+            "backend_state": "TERMINAL_DIAG_PENDING",
+            "terminal_reason": "retrying terminal diagnosis after a previously confirmed process exit",
+            "terminal_diagnosis_deferred": True,
+            "terminal_retry_only": True,
+            **({
+                "exit_code": task["exit_code"],
+                "terminal_ok": task["exit_code"] == 0,
+                "backend_finished_at": task.get("backend_finished_at"),
+            } if task.get("exit_code") is not None else {}),
+        }
+        for task in snapshot.get("tasks", [])
+        if task.get("status") == "running" and task.get("id") and task.get("terminal_transition_deferred")
+    }
+
+
 def running_probe_snapshot_outside_lock(
     purpose: str = "running-probe",
     *,
@@ -76,33 +100,7 @@ def running_probe_snapshot_outside_lock(
         with deps.state_lock(shared=True, purpose=f"{purpose}:snapshot"):
             snapshot = deps.load_state()
             if not deps.running_probe_due(snapshot):
-                pending = {
-                    str(task.get("id") or ""): {
-                        "state": "dead",
-                        "alive_pids": [],
-                        "vram_mb": 0,
-                        "ram_mb": 0,
-                        "pcpu": 0.0,
-                        "backend_state": "TERMINAL_DIAG_PENDING",
-                        "terminal_reason": (
-                            "retrying terminal diagnosis after a previously confirmed process exit"
-                        ),
-                        "terminal_diagnosis_deferred": True,
-                        "terminal_retry_only": True,
-                        # A budget-delayed log diagnosis must retain the
-                        # backend's confirmed exit result. Otherwise a short
-                        # successful job falls back to missing-marker heuristics.
-                        **({
-                            "exit_code": task["exit_code"],
-                            "terminal_ok": task["exit_code"] == 0,
-                            "backend_finished_at": task.get("backend_finished_at"),
-                        } if task.get("exit_code") is not None else {}),
-                    }
-                    for task in snapshot.get("tasks", [])
-                    if task.get("status") == "running"
-                    and task.get("id")
-                    and task.get("terminal_transition_deferred")
-                }
+                pending = pending_terminal_retries(snapshot)
                 return pending, set(pending)
             running_ids = {
                 str(t.get("id") or "")

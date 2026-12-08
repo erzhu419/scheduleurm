@@ -183,6 +183,7 @@ def build_status_command_deps(namespace: Mapping[str, Any]) -> StatusCommandDeps
         save_state=_ns(namespace, "save_state"),
         compute_node_load_seconds=_ns(namespace, "compute_node_load_seconds"),
         probe_all=_ns(namespace, "probe_all"),
+        load_node_probe_cache=_ns(namespace, "_load_node_probe_cache"),
         apply_cpu_slot_accounting_to_nodes=_ns(namespace, "_apply_cpu_slot_accounting_to_nodes"),
         iter_node_summary_nodes=_ns(namespace, "_iter_node_summary_nodes"),
         node_display_name=_ns(namespace, "_node_display_name"),

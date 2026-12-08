@@ -12,7 +12,7 @@ def _deps(**overrides):
         "reconcile_queued_launch_artifacts_before_dispatch": lambda task, state: None,
         "task_run_identity": lambda task: task.get("identity"),
         "same_run_identity_live_artifact_reason": (
-            lambda task, state, run_key, identity_index=None: ""
+            lambda task, state, run_key, identity_index=None, **kwargs: ""
         ),
         "eviction_cooldown_block_reason": lambda task: "",
         "queued_wait_for_file_block_reason": lambda task: "",
@@ -82,7 +82,7 @@ def test_dispatch_task_gates_blocks_terminal_artifact_before_other_reasons():
         running_keys=set(),
         deps=_deps(
             same_run_identity_live_artifact_reason=(
-                lambda task, state, run_key, identity_index=None: "terminal artifact"
+                lambda task, state, run_key, identity_index=None, **kwargs: "terminal artifact"
             ),
             eviction_cooldown_block_reason=lambda task: "cooldown",
         ),

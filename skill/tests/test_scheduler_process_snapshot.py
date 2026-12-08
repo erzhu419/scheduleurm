@@ -129,7 +129,10 @@ def test_one_display_row_accounts_for_all_gpus_and_marks_stale_snapshot():
     nodes = [{"name": "node007", "alive": True, "process_snapshot": {
         "sampled_at": 1000, "processes": [proc],
     }}]
-    rows = external_display_tasks({"tasks": []}, nodes, is_control_process=lambda *args: False, now=1300)
+    fresh_rows = external_display_tasks({"tasks": []}, nodes, is_control_process=lambda *args: False, now=1300)
+    assert "probe_unknown_since" not in fresh_rows[0]
+
+    rows = external_display_tasks({"tasks": []}, nodes, is_control_process=lambda *args: False, now=1600)
 
     assert len(rows) == 1
     assert rows[0]["gpu_indices"] == [1, 3]

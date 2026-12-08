@@ -706,7 +706,7 @@ def test_stage_code_tar_for_launch_creates_scp_unpacks_and_marks_success(tmp_pat
     assert "--exclude=src/checkpoints" in subprocess_calls[0][0]
     assert "--exclude=src/results/**" in subprocess_calls[0][0]
     assert subprocess_calls[0][1]["cwd"] == str(tmp_path)
-    assert subprocess_calls[1][0][:3] == ["scp", "-p", "2222"]
+    assert subprocess_calls[1][0][:3] == ["scp", "-P", "2222"]
     assert subprocess_calls[1][0][-1] == (
         "user@node001:/remote/work/"
         ".scheduleurm_code_stage_111_222000000000_t1.tar"

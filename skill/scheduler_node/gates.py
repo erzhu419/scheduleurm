@@ -452,7 +452,8 @@ def node_schedulable_cpu_free(task: dict, node_state: dict, node_info: dict) -> 
 def node_resources_ok(task: dict, node_state: dict, node_info: dict,
                       *, deps: NodeResourceGateDeps) -> tuple[bool, str]:
     """CPU + RAM + concurrency check at node level."""
-    if str(node_info.get("os") or node_state.get("os") or "").lower() == "windows":
+    native_local = node_state.get("name") == "local" and node_info.get("host") is None
+    if str(node_info.get("os") or node_state.get("os") or "").lower() == "windows" and not native_local:
         return False, WINDOWS_TASK_DISPATCH_BLOCK_REASON
     cap = node_concurrency_cap_for_task(task, node_info)
     cur_running = node_state.get("running_count", 0)

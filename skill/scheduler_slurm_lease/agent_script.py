@@ -1,0 +1,668 @@
+"""Pure-Python 3.6+ Slurm lease agent script executed inside an sbatch lease job."""
+
+from __future__ import annotations
+
+import hashlib
+
+
+LEASE_AGENT_SOURCE = r'''#!/usr/bin/env python3
+"""Scheduleurm Slurm lease agent running inside an allocated Slurm batch job.
+
+All child tasks launched by this agent inherit the Slurm job's proctrack/cgroup
+and cpuset so they are natively visible and accounted for in Slurm.
+"""
+
+from __future__ import print_function
+
+import argparse
+import fcntl
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+
+HEARTBEAT_INTERVAL_S = 5.0
+POLL_INTERVAL_S = 0.15
+KILL_VERIFICATION_FAILED_RC = 75
+
+
+def _atomic_write_json(path, data):
+    parent = os.path.dirname(path)
+    if parent and not os.path.isdir(parent):
+        os.makedirs(parent, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".tmp_", dir=parent)
+    try:
+        os.fchmod(fd, 0o644)
+        with os.fdopen(fd, "w") as handle:
+            json.dump(data, handle, separators=(",", ":"))
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+        tmp = None
+    finally:
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
+def _read_json(path, default=None):
+    try:
+        with open(path, "r") as handle:
+            return json.load(handle)
+    except Exception:
+        return default
+
+
+def _cpuset_count():
+    try:
+        if hasattr(os, "sched_getaffinity"):
+            return len(os.sched_getaffinity(0))
+    except Exception:
+        pass
+    try:
+        return int(os.environ.get("SLURM_CPUS_PER_TASK") or os.cpu_count() or 1)
+    except Exception:
+        return 1
+
+
+def _proc_stat_info(pid):
+    """Return (state, start_ticks) for pid, or (None, None) if missing."""
+    try:
+        with open("/proc/%d/stat" % int(pid), "r") as handle:
+            text = handle.read()
+    except OSError:
+        return None, None
+    rparen = text.rfind(")")
+    if rparen < 0:
+        return None, None
+    fields = text[rparen + 2:].split()
+    if len(fields) < 20:
+        return None, None
+    state = fields[0]
+    try:
+        start_ticks = int(fields[19])
+    except ValueError:
+        start_ticks = None
+    return state, start_ticks
+
+
+def _pid_is_live(pid, expected_ticks=None):
+    state, actual_ticks = _proc_stat_info(pid)
+    if state is None or state in ("Z", "X"):
+        return False, False
+    if expected_ticks is not None and actual_ticks is not None and int(actual_ticks) != int(expected_ticks):
+        return False, True
+    return True, False
+
+
+def _read_exit_status(status_path, expected_token):
+    if not status_path or not expected_token:
+        return None
+    try:
+        with open(status_path, "r") as handle:
+            line = handle.readline().strip()
+    except OSError:
+        return None
+    parts = line.split("\t")
+    if len(parts) < 3:
+        return None
+    if parts[2].strip() != str(expected_token).strip():
+        return None
+    try:
+        return {
+            "exit_code": int(parts[0]),
+            "finished_at": float(parts[1]),
+            "token": parts[2].strip(),
+        }
+    except ValueError:
+        return None
+
+
+def _host_metrics():
+    free_ram = 0
+    total_ram = 0
+    try:
+        with open("/proc/meminfo", "r") as handle:
+            for line in handle:
+                if line.startswith("MemTotal:"):
+                    total_ram = int(line.split()[1]) // 1024
+                elif line.startswith("MemAvailable:"):
+                    free_ram = int(line.split()[1]) // 1024
+    except Exception:
+        pass
+    loadavg = 0.0
+    try:
+        with open("/proc/loadavg", "r") as handle:
+            loadavg = float(handle.read().split()[0])
+    except Exception:
+        pass
+    cores = 0
+    try:
+        with open("/proc/cpuinfo", "r") as handle:
+            cores = sum(1 for line in handle if line.startswith("processor\t:") or line.startswith("processor :"))
+    except Exception:
+        cores = os.cpu_count() or 0
+    user_threads = None
+    user_thread_limit = None
+    try:
+        out = subprocess.check_output(
+            ["ps", "-eLo", "user="],
+            stderr=subprocess.DEVNULL,
+            timeout=3,
+        ).decode("utf-8", "replace")
+        me = os.environ.get("USER") or ""
+        if not me:
+            import pwd
+            me = pwd.getpwuid(os.getuid()).pw_name
+        user_threads = sum(1 for line in out.splitlines() if line.strip() == me)
+    except Exception:
+        pass
+    try:
+        import resource
+        soft_lim, _ = resource.getrlimit(resource.RLIMIT_NPROC)
+        if soft_lim and soft_lim > 0:
+            user_thread_limit = int(soft_lim)
+    except Exception:
+        pass
+    return {
+        "free_ram_mb": free_ram,
+        "total_ram_mb": total_ram,
+        "loadavg": loadavg,
+        "cores": cores,
+        "user_threads": user_threads,
+        "user_thread_limit": user_thread_limit,
+    }
+
+
+def _ps_tree_snapshot():
+    """Return (children_map, rss_kb_map, pcpu_map, stat_map, pgid_map)."""
+    children = {}
+    rss_kb = {}
+    pcpu = {}
+    stat_map = {}
+    pgid_map = {}
+    try:
+        out = subprocess.check_output(
+            ["ps", "-eo", "pid=,ppid=,pgid=,rss=,pcpu=,stat="],
+            stderr=subprocess.DEVNULL,
+            timeout=4,
+        ).decode("utf-8", "replace")
+    except Exception:
+        return children, rss_kb, pcpu, stat_map, pgid_map
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) < 6:
+            continue
+        try:
+            pid = int(parts[0])
+            ppid = int(parts[1])
+            pgid = int(parts[2])
+            rss = int(parts[3])
+            cpu = float(parts[4])
+            st = parts[5]
+        except ValueError:
+            continue
+        children.setdefault(ppid, []).append(pid)
+        rss_kb[pid] = rss
+        pcpu[pid] = cpu
+        stat_map[pid] = st
+        pgid_map[pid] = pgid
+    return children, rss_kb, pcpu, stat_map, pgid_map
+
+
+def _descendants_of(roots, children):
+    visited = set()
+    stack = list(roots)
+    while stack:
+        pid = stack.pop()
+        if pid in visited:
+            continue
+        visited.add(pid)
+        for child in children.get(pid, ()):
+            if child not in visited:
+                stack.append(child)
+    return visited
+
+
+def _sum_pss_kb(pids):
+    total_kb = 0
+    found = False
+    for pid in pids:
+        path = "/proc/%d/smaps_rollup" % int(pid)
+        try:
+            with open(path, "r") as handle:
+                for line in handle:
+                    if line.startswith("Pss:"):
+                        total_kb += int(line.split()[1])
+                        found = True
+                        break
+        except OSError:
+            continue
+    return total_kb if found else None
+
+
+class LeaseAgent(object):
+    def __init__(self, lease_dir, broker_lock, idle_timeout_s):
+        self.lease_dir = lease_dir
+        self.broker_lock = broker_lock
+        self.idle_timeout_s = max(15.0, float(idle_timeout_s))
+        self.req_dir = os.path.join(lease_dir, "requests")
+        self.resp_dir = os.path.join(lease_dir, "responses")
+        self.ready_path = os.path.join(lease_dir, "ready.json")
+        self.heartbeat_path = os.path.join(lease_dir, "heartbeat.json")
+        self.exiting_path = os.path.join(lease_dir, "exiting.json")
+        self.tasks_state_path = os.path.join(lease_dir, "agent_tasks.json")
+        self.hostname = socket.gethostname()
+        self.slurm_job_id = str(os.environ.get("SLURM_JOB_ID") or "")
+        self.cpuset_count = _cpuset_count()
+        self.started_at = time.time()
+        self.tasks = {}
+        self.idle_since = self.started_at
+        self.shutdown_requested = False
+        os.makedirs(self.req_dir, exist_ok=True)
+        os.makedirs(self.resp_dir, exist_ok=True)
+        saved = _read_json(self.tasks_state_path, {})
+        if isinstance(saved, dict):
+            self.tasks = saved
+
+    def _reap_children(self):
+        while True:
+            try:
+                pid, _ = os.waitpid(-1, os.WNOHANG)
+                if pid <= 0:
+                    break
+            except ChildProcessError:
+                break
+            except OSError:
+                break
+
+    def _save_tasks(self):
+        _atomic_write_json(self.tasks_state_path, self.tasks)
+
+    def _handle_launch(self, req):
+        task_key = str(req.get("task_key") or "")
+        if not task_key:
+            return {"ok": False, "error": "missing task_key"}
+        existing = self.tasks.get(task_key)
+        if existing:
+            return {
+                "ok": True,
+                "pid": existing["pid"],
+                "pgid": existing["pgid"],
+                "start_ticks": existing.get("start_ticks"),
+                "started_at": existing["started_at"],
+                "remote_now": time.time(),
+                "slurm_job_id": self.slurm_job_id,
+                "hostname": self.hostname,
+                "reused_receipt": True,
+            }
+        cwd = str(req.get("cwd") or "")
+        if not cwd or not os.path.isdir(cwd):
+            return {"ok": False, "error": "cwd missing on %s: %s" % (self.hostname, cwd)}
+        log_path = str(req.get("log_path") or "")
+        status_path = str(req.get("exit_status_path") or "")
+        status_token = str(req.get("exit_status_token") or "")
+        wrapped_cmd = str(req.get("wrapped_cmd") or "")
+        extra_env = req.get("env") or {}
+        if not wrapped_cmd or not log_path:
+            return {"ok": False, "error": "missing wrapped_cmd or log_path"}
+
+        log_parent = os.path.dirname(log_path)
+        if log_parent and not os.path.isdir(log_parent):
+            os.makedirs(log_parent, exist_ok=True)
+        if status_path:
+            st_parent = os.path.dirname(status_path)
+            if st_parent and not os.path.isdir(st_parent):
+                os.makedirs(st_parent, exist_ok=True)
+            try:
+                os.unlink(status_path)
+            except OSError:
+                pass
+
+        env = os.environ.copy()
+        for k, v in extra_env.items():
+            if v is None:
+                env.pop(str(k), None)
+            else:
+                env[str(k)] = str(v)
+
+        started_at = time.time()
+        try:
+            with open(log_path, "wb") as log_fh, open(os.devnull, "rb") as devnull:
+                proc = subprocess.Popen(
+                    ["bash", "-c", wrapped_cmd],
+                    cwd=cwd,
+                    env=env,
+                    stdin=devnull,
+                    stdout=log_fh,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                    close_fds=True,
+                )
+        except Exception as exc:
+            return {"ok": False, "error": "spawn failed on %s: %s" % (self.hostname, exc)}
+
+        pid = int(proc.pid)
+        _state, start_ticks = _proc_stat_info(pid)
+        record = {
+            "task_key": task_key,
+            "task_id": str(req.get("task_id") or ""),
+            "client_id": str(req.get("client_id") or ""),
+            "pid": pid,
+            "pgid": pid,
+            "start_ticks": start_ticks,
+            "started_at": started_at,
+            "reserved_slots": max(1, int(req.get("reserved_slots") or 1)),
+            "log_path": log_path,
+            "exit_status_path": status_path,
+            "exit_status_token": status_token,
+        }
+        self.tasks[task_key] = record
+        self.idle_since = None
+        self._save_tasks()
+        return {
+            "ok": True,
+            "pid": pid,
+            "pgid": pid,
+            "start_ticks": start_ticks,
+            "started_at": started_at,
+            "remote_now": time.time(),
+            "slurm_job_id": self.slurm_job_id,
+            "hostname": self.hostname,
+        }
+
+    def _handle_kill(self, req):
+        task_key = str(req.get("task_key") or "")
+        pgids = [int(x) for x in (req.get("pgids") or []) if int(x) > 0]
+        pids = [int(x) for x in (req.get("pids") or []) if int(x) > 0]
+        rec = self.tasks.get(task_key)
+        if rec:
+            if rec.get("pgid") and int(rec["pgid"]) not in pgids:
+                pgids.append(int(rec["pgid"]))
+            if rec.get("pid") and int(rec["pid"]) not in pids:
+                pids.append(int(rec["pid"]))
+
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            for pgid in pgids:
+                try:
+                    os.killpg(pgid, sig)
+                except OSError:
+                    pass
+            for pid in pids:
+                try:
+                    os.kill(pid, sig)
+                except OSError:
+                    pass
+            self._reap_children()
+            time.sleep(0.5 if sig == signal.SIGTERM else 0.4)
+            self._reap_children()
+
+        _children, _rss, _pcpu, stat_map, pgid_map = _ps_tree_snapshot()
+        survivors = []
+        for pgid in pgids:
+            for pid, p_pgid in pgid_map.items():
+                st = stat_map.get(pid, "")
+                if p_pgid == pgid and st and st[0] not in ("Z", "X"):
+                    survivors.append("pgid:%d(pid=%d)" % (pgid, pid))
+                    break
+        for pid in pids:
+            st = stat_map.get(pid, "")
+            if st and st[0] not in ("Z", "X"):
+                survivors.append("pid:%d" % pid)
+
+        if survivors:
+            return {
+                "ok": False,
+                "rc": KILL_VERIFICATION_FAILED_RC,
+                "error": "kill verification found surviving process identities: " + ", ".join(survivors),
+            }
+        if rec:
+            rec["killed_at"] = time.time()
+            self._save_tasks()
+        return {"ok": True, "rc": 0, "message": "killed"}
+
+    def _collect_task_telemetry(self):
+        self._reap_children()
+        children, rss_kb, pcpu, stat_map, pgid_map = _ps_tree_snapshot()
+        now = time.time()
+        task_rows = {}
+        active_count = 0
+        active_slots = 0
+        stale_keys = []
+
+        for task_key, rec in list(self.tasks.items()):
+            pid = int(rec.get("pid") or 0)
+            pgid = int(rec.get("pgid") or 0)
+            expected_ticks = rec.get("start_ticks")
+            alive_root, identity_mismatch = _pid_is_live(pid, expected_ticks) if pid > 0 else (False, False)
+            exit_status = _read_exit_status(rec.get("exit_status_path"), rec.get("exit_status_token"))
+            alive_pids = []
+            ram_mb = 0
+            cpu_pct = 0.0
+            if alive_root:
+                tree = _descendants_of([pid], children)
+                if pgid > 0:
+                    for p, p_pgid in pgid_map.items():
+                        if p_pgid == pgid:
+                            tree.add(p)
+                live_tree = [
+                    p for p in tree
+                    if (stat_map.get(p, "?")[:1] not in ("Z", "X"))
+                ]
+                if pid not in live_tree:
+                    live_tree.insert(0, pid)
+                alive_pids = sorted(live_tree)
+                pss_kb = _sum_pss_kb(alive_pids)
+                if pss_kb is not None:
+                    ram_mb = int(round(pss_kb / 1024.0))
+                else:
+                    ram_mb = int(round(sum(rss_kb.get(p, 0) for p in alive_pids) / 1024.0))
+                cpu_pct = round(sum(pcpu.get(p, 0.0) for p in alive_pids), 2)
+                active_count += 1
+                active_slots += max(1, int(rec.get("reserved_slots") or 1))
+            else:
+                if "dead_since" not in rec:
+                    rec["dead_since"] = now
+                elif now - float(rec["dead_since"]) > 3600:
+                    stale_keys.append(task_key)
+
+            task_rows[task_key] = {
+                "task_id": rec.get("task_id") or "",
+                "client_id": rec.get("client_id") or "",
+                "pid": pid,
+                "pgid": pgid,
+                "alive": bool(alive_root),
+                "identity_mismatch": bool(identity_mismatch),
+                "alive_pids": alive_pids,
+                "ram_mb": ram_mb,
+                "pcpu": cpu_pct,
+                "reserved_slots": max(1, int(rec.get("reserved_slots") or 1)),
+                "started_at": rec.get("started_at"),
+                "exit_status": exit_status,
+            }
+
+        if stale_keys:
+            for key in stale_keys:
+                self.tasks.pop(key, None)
+            self._save_tasks()
+
+        if active_count > 0:
+            self.idle_since = None
+        elif self.idle_since is None:
+            self.idle_since = now
+
+        return task_rows, active_count, active_slots
+
+    def write_heartbeat(self):
+        task_rows, active_count, active_slots = self._collect_task_telemetry()
+        host = _host_metrics()
+        payload = {
+            "ts": time.time(),
+            "hostname": self.hostname,
+            "agent_pid": os.getpid(),
+            "slurm_job_id": self.slurm_job_id,
+            "cpuset_count": self.cpuset_count,
+            "active_task_count": active_count,
+            "active_slots": active_slots,
+            "idle_since": self.idle_since,
+            "idle_timeout_s": self.idle_timeout_s,
+            "host": host,
+            "tasks": task_rows,
+        }
+        _atomic_write_json(self.heartbeat_path, payload)
+        return payload
+
+    def process_requests(self):
+        processed = False
+        try:
+            names = sorted(os.listdir(self.req_dir))
+        except OSError:
+            return False
+        for name in names:
+            if not name.endswith(".json") or name.startswith("."):
+                continue
+            req_path = os.path.join(self.req_dir, name)
+            req = _read_json(req_path)
+            if not isinstance(req, dict):
+                try:
+                    os.unlink(req_path)
+                except OSError:
+                    pass
+                continue
+            req_id = str(req.get("req_id") or name[:-5])
+            op = str(req.get("op") or "")
+            if op == "launch":
+                resp = self._handle_launch(req)
+            elif op == "kill":
+                resp = self._handle_kill(req)
+            elif op == "probe":
+                hb = self.write_heartbeat()
+                resp = {"ok": True, "heartbeat": hb}
+            else:
+                resp = {"ok": False, "error": "unknown op: %s" % op}
+            resp["req_id"] = req_id
+            resp["handled_at"] = time.time()
+            _atomic_write_json(os.path.join(self.resp_dir, req_id + ".json"), resp)
+            try:
+                os.unlink(req_path)
+            except OSError:
+                pass
+            processed = True
+        return processed
+
+    def _try_idle_exit(self):
+        if self.idle_since is None:
+            return False
+        if time.time() - float(self.idle_since) < self.idle_timeout_s:
+            return False
+        lock_parent = os.path.dirname(self.broker_lock)
+        if lock_parent and not os.path.isdir(lock_parent):
+            os.makedirs(lock_parent, exist_ok=True)
+        with open(self.broker_lock, "a+") as lock_fh:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+            try:
+                # Re-check requests and live tasks while holding broker lock so
+                # no concurrent launch can race into a shutting-down lease.
+                if self.process_requests():
+                    self.write_heartbeat()
+                    return False
+                _rows, active_count, _slots = self._collect_task_telemetry()
+                if active_count > 0:
+                    return False
+                if self.idle_since is None or time.time() - float(self.idle_since) < self.idle_timeout_s:
+                    return False
+                _atomic_write_json(
+                    self.exiting_path,
+                    {
+                        "ts": time.time(),
+                        "reason": "idle_timeout",
+                        "slurm_job_id": self.slurm_job_id,
+                        "hostname": self.hostname,
+                    },
+                )
+                return True
+            finally:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+    def _cleanup_old_responses(self):
+        cutoff = time.time() - 300.0
+        try:
+            for name in os.listdir(self.resp_dir):
+                if not name.endswith(".json"):
+                    continue
+                path = os.path.join(self.resp_dir, name)
+                try:
+                    if os.stat(path).st_mtime < cutoff:
+                        os.unlink(path)
+                except OSError:
+                    pass
+        except OSError:
+            pass
+
+    def run(self):
+        def _on_signal(_signum, _frame):
+            self.shutdown_requested = True
+
+        signal.signal(signal.SIGTERM, _on_signal)
+        signal.signal(signal.SIGINT, _on_signal)
+
+        ready = {
+            "ts": self.started_at,
+            "hostname": self.hostname,
+            "agent_pid": os.getpid(),
+            "slurm_job_id": self.slurm_job_id,
+            "cpuset_count": self.cpuset_count,
+        }
+        _atomic_write_json(self.ready_path, ready)
+        self.write_heartbeat()
+        last_hb = time.monotonic()
+        last_gc = last_hb
+
+        while not self.shutdown_requested:
+            did_work = self.process_requests()
+            now_mono = time.monotonic()
+            if did_work or now_mono - last_hb >= HEARTBEAT_INTERVAL_S:
+                self.write_heartbeat()
+                last_hb = now_mono
+            if now_mono - last_gc >= 60.0:
+                self._cleanup_old_responses()
+                last_gc = now_mono
+            if self._try_idle_exit():
+                break
+            time.sleep(POLL_INTERVAL_S)
+
+        if self.shutdown_requested:
+            _atomic_write_json(
+                self.exiting_path,
+                {
+                    "ts": time.time(),
+                    "reason": "signal",
+                    "slurm_job_id": self.slurm_job_id,
+                    "hostname": self.hostname,
+                },
+            )
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Scheduleurm Slurm lease agent")
+    parser.add_argument("--lease-dir", required=True)
+    parser.add_argument("--broker-lock", required=True)
+    parser.add_argument("--idle-timeout-s", type=float, default=180.0)
+    args = parser.parse_args()
+    agent = LeaseAgent(args.lease_dir, args.broker_lock, args.idle_timeout_s)
+    agent.run()
+
+
+if __name__ == "__main__":
+    main()
+'''
+
+LEASE_AGENT_SHA256 = hashlib.sha256(LEASE_AGENT_SOURCE.encode("utf-8")).hexdigest()

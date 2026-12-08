@@ -50,22 +50,59 @@ GPU 在 dispatch 时通过 `nvidia-smi --query-gpu=memory.used,memory.total,util
 
 依赖：Python 3.10+，每个 GPU 节点上有 `nvidia-smi`，远程节点免密 SSH，可选 `systemd --user` 跑 watcher 守护。
 
-### Package / Release
+### Package / Release（`v0.2.0`）
 
-不需要 clone 仓库，直接安装版本化 wheel：
+#### Linux / WSL（Python 3.10+）
+
+全新安装（无需 clone 仓库）：
 
 ```bash
 python3 -m venv ~/.venvs/scheduleurm
 ~/.venvs/scheduleurm/bin/python -m pip install \
-  'scheduleurm[mcp,tui] @ https://github.com/erzhu419/scheduleurm/releases/download/v0.1.1/scheduleurm-0.1.1-py3-none-any.whl'
-~/.venvs/scheduleurm/bin/scheduleurm --help
+  'scheduleurm[mcp,tui] @ https://github.com/erzhu419/scheduleurm/releases/download/v0.2.0/scheduleurm-0.2.0-py3-none-any.whl'
+~/.venvs/scheduleurm/bin/scheduleurm --version
 ```
 
-按上文配置节点，再用安装后的 `scheduleurm watch --interval 60` 自动派发。
-`scheduleurm-mcp` 是本地 stdio MCP 入口。pip 安装不会启动服务、改动已有队列
-或私人配置，也不会自动注册 Claude skill。
-下载见 [Releases](https://github.com/erzhu419/scheduleurm/releases)，说明见
-[package guide](packaging/README.md)。
+从旧版 wheel 升级：
+
+```bash
+~/.venvs/scheduleurm/bin/python -m pip install --upgrade \
+  'scheduleurm[mcp,tui] @ https://github.com/erzhu419/scheduleurm/releases/download/v0.2.0/scheduleurm-0.2.0-py3-none-any.whl'
+~/.venvs/scheduleurm/bin/scheduleurm --version
+# 重启 watcher 加载新版代码：
+systemctl --user restart scheduler   # 或重启你手动运行的 scheduleurm watch
+```
+
+> **本机仓库 `--link` 安装说明**：如果你的机器是通过 `./install.sh --link`
+> 直接软链到本机仓库（`~/.claude/skills/scheduler -> <repo>/skill`），**不需要**
+> 执行上面的 `pip install` 命令；只需 `git pull`（若跟踪 `master`）并重启 watcher。
+> 如果本机仓库已经处于最新含 `slurm_lease` 的代码且 watcher 已在最新代码上启动，
+> **无需手动输入任何升级命令**。
+
+#### Windows 10/11 x64（便携压缩包：支持全新安装与原地升级）
+
+1. 在 [Releases](https://github.com/erzhu419/scheduleurm/releases) 下载
+   `Scheduleurm-0.2.0-Windows-x64.zip`，并**完整解压**（不要直接在系统压缩包预览窗口里双击运行）。
+2. **若从旧版（如 `0.1.0-win.4`）升级**：先关闭正在运行的 `start-watcher.cmd`、
+   `open-tui.cmd` 以及已连接该目录的 Codex / MCP 进程。
+3. 双击 `install.cmd`（或 PowerShell 运行 `.\install.cmd -InstallDir "D:\Apps\Scheduleurm"`），
+   自动安装或**原地升级**到 `%LOCALAPPDATA%\Scheduleurm`（自带 Python 3.14、`textual`、
+   `mcp`、`pywin32`，无需管理员权限）。升级时**自动保留 `state\` 目录**下的
+   `nodes.json`、`queue.json`、日志与历史；若检测到 `state\nodes.json` 仍含旧版
+   `sudo_ssh_host`，安装器会自动提示你切换为 `slurm_lease: true`。
+4. 从开始菜单打开 **Scheduleurm**（或运行 `open-tui.cmd`）；需要自动派发时双击
+   `start-watcher.cmd` 并保留窗口。可选 Codex MCP 注册（在安装目录打开 PowerShell）：
+
+```powershell
+$here = (Get-Location).Path
+codex mcp add scheduleurm -- (Join-Path $here 'runtime\python.exe') -X utf8 -B (Join-Path $here 'run.py') --mcp
+```
+
+按上文配置节点（Slurm 管控的 HPC 计算节点请按下方 [Slurm Lease 零 sudo 调度](#slurm-lease-零-sudo-调度禁止影子任务集群必读)
+启用 `"slurm_lease": true`），再启动 `scheduleurm watch --interval 60`（Windows 下运行
+`start-watcher.cmd`）。`scheduleurm-mcp` 是本地 stdio MCP 入口。安装不会自动启动服务、
+改动已有队列或私人配置。下载见 [Releases](https://github.com/erzhu419/scheduleurm/releases)，
+说明见 [package guide](packaging/README.md)。
 
 ### 仓库 / Claude Skill
 
@@ -155,18 +192,70 @@ python3 $sch cancel t0042
 
 完整子命令：`python3 scheduler.py --help`。
 
-## Slurm 支持状态
+## Slurm Lease 零 sudo 调度（禁止影子任务集群必读）
 
-新的任务只走 scheduleurm 自己的调度/派发路径。旧 Slurm 安装和提交路径已经移除；历史
-queue/history 里带 `slurm_job_id` 的记录仍可作为只读 legacy 记录展示，但 scheduleurm 不再通过
-Slurm 提交、取消、探测或迁移新任务。
+在管理员要求所有计算任务必须在 Slurm 中可见、禁止脱离 Slurm 的"影子任务"（如直接
+`sudo ssh` 进计算节点起进程）的 HPC 集群上，`v0.2.0+` 新增了 **`SlurmLeaseBackend`**
+（`skill/scheduler_slurm_lease/`）：
 
-类层次：
+- **所有任务在 Slurm 中完全可见**：通过普通用户登录节点提交 `sbatch` 租约作业，
+  所有调度任务都在租约作业的 Slurm cgroup/cpuset 内运行，`squeue` / 管理员审计完全可见，
+  **零 sudo、无影子任务**。
+- **多端自动共享租约池**：同一账号下的多台 Linux / WSL / Windows 客户端只要配置相同的共享 NFS
+  `slurm_lease_root`，会自动通过 NFS `flock` 复用已有 Slurm 租约、协同核算账号 QoS CPU/作业数上限，
+  且租约空闲超过 `slurm_lease_idle_timeout_s` 后自动退出释放资源。
+- **Windows 大脚本兼容**：部署约 76 KB 租约代理/协调脚本时，Windows 侧会自动切换为
+  `bash -s` 通过 SSH `stdin` 流式传输，不受 Windows `CreateProcess` 32,767 字符命令行长度限制。
+- **当前覆盖范围**：`SlurmLeaseBackend` 当前覆盖 CPU 计算节点；历史只读 `slurm_job_id`
+  记录仍由 `LegacyExternalBackend` 兼容展示。GPU 节点的 Slurm 租约（`--gres=gpu`）暂未包含。
+
+### HPC 节点 `nodes.json` 迁移步骤
+
+编辑本机节点配置（Linux/WSL：`~/.claude/scheduler/nodes.json`；Windows 便携版：
+`%LOCALAPPDATA%\Scheduleurm\state\nodes.json`）：
+
+1. **删除**旧配置中的 `"sudo_ssh_host"` 和 `"sudo_ssh_run_as"` 字段。
+2. 将 `"host"` 设为普通用户的登录节点 SSH 别名（可配合 `"ssh_proxy_jump"` / `"ssh_proxy_jumps"`）。
+3. 开启 `"slurm_lease": true` 并填写租约参数（同账号多人共用时填写同一个 NFS `"slurm_lease_root"`）：
+
+```json
+"hpc-node001": {
+  "host": "hpc-login",
+  "slurm_lease": true,
+  "slurm_lease_node": "node001",
+  "slurm_lease_partition": "cpu",
+  "slurm_lease_qos": "research",
+  "slurm_lease_cpus_per_slot": 1,
+  "slurm_lease_max_total_cpus": 48,
+  "slurm_lease_max_jobs": 8,
+  "slurm_lease_chunk_cpus": 8,
+  "slurm_lease_idle_timeout_s": 180,
+  "slurm_lease_root": "~/scheduleurm_work/.slurm_leases",
+  "remote_workspace_root": "/home/YOUR_USER/scheduleurm_work",
+  "cpu_cores": 96,
+  "reserved_cpu_cores": 1,
+  "ram_mb": 0,
+  "max_vram_per_task": 0,
+  "cpu_slot_accounting": true,
+  "disable_auto_adopt": true,
+  "capabilities": ["cpu"]
+}
+```
+
+若目标集群不需要 `--qos`，可将 `"slurm_lease_qos"` 设为 `""`。若登录节点非交互 `$PATH`
+下找不到 Slurm 命令，可显式填写 `"slurm_bin_dir"`（未填时会自动查找 `$PATH` 以及
+`/cm/shared/apps/slurm/*/bin`）。修改 `nodes.json` 后重启 watcher（Linux/WSL 执行
+`systemctl --user restart scheduler`，Windows 重开 `start-watcher.cmd`）并刷新 TUI 即可看到
+`lease=...` 租约状态。完整字段见 [docs/CONFIGURATION.md](docs/CONFIGURATION.md) 与
+[docs/nodes.example.json](docs/nodes.example.json)。
+
+后端类层次：
 - `Backend`（ABC）—— `launch(task, node_state=None)` / `kill` / `batch_probe`
 - `LocalBackend` —— `ssh + nohup` 路径，`enable_claims` 时调用 `_ClaimManager.claim()` 做 Phase 3.2 跨 scheduler 互斥
-- `WindowsBackend` —— Windows CPU 节点 launch/probe 路径
+- `SlurmLeaseBackend` —— 零 sudo Slurm 共享租约池路径（`sbatch` + 共享 NFS broker/agent）
+- `WindowsBackend` —— Windows CPU 节点（含本机 Windows）launch/probe 路径
 - `LegacyExternalBackend` —— 只读兼容旧外部管理记录，例如历史 `slurm_job_id` 任务
-- `HybridBackend` —— local/windows/legacy 路由；`_BACKEND` 实际就是这个
+- `HybridBackend` —— local / slurm_lease / windows / legacy 路由；`_BACKEND` 实际就是这个
 
 **Phase 3.2 跨 scheduler claims 层（已实装）**：
 
@@ -315,10 +404,10 @@ python3 skill/test_regression.py
 
 ## 状态 / 范围
 
-- 实际在用：WSL2 local + 2 个远程 SSH 节点，24/7 后台 watcher，每月几千个任务。
-- 测试过：NVIDIA GPU（3060/3080Ti/4060），仅 Linux，仅单用户。
-- 没测过：Mac/Windows 原生、多用户、K8s/SLURM/RayCluster 集成。
-- 不是目标：企业级调度器特性（队列、按组的优先级、公平性、计费）。它就是个单用户工具。
+- 实际在用：Linux / WSL2 + 远程 SSH GPU/CPU 节点 + Slurm Lease HPC CPU 节点 + Windows 10/11 x64 客户端，24/7 后台 watcher，每月几千个任务。
+- 测试过：NVIDIA GPU（3060/3080Ti/4060/A100）、Linux/WSL、Windows 10/11 x64 便携版、零 sudo Slurm CPU 租约池（`sbatch` + 共享 NFS）。
+- 暂未覆盖：macOS 原生、Slurm GPU 租约（`--gres=gpu`）、K8s/RayCluster 集成。
+- 不是目标：企业级多租户集群管理（按组公平性、计费等）。每台客户端维护各自队列，并在共享节点上通过 claims 或共享 Slurm 租约协同。
 
 ## 许可证
 

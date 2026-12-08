@@ -95,7 +95,7 @@ def _deps(
             },
         )
 
-    def apply_gate(task, *, state, running_keys, identity_index, deps):
+    def apply_gate(task, *, state, running_keys, identity_index, artifact_probes, deps):
         calls.append(("gate", task["id"]))
         assert identity_index["tasks_by_id"][task["id"]] is task
         return SimpleNamespace(

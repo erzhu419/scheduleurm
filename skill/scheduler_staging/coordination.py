@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
-import fcntl
+try:
+    from scheduler_file_lock import LOCK_EX, LOCK_NB, LOCK_UN, flock
+except ModuleNotFoundError:
+    from ..scheduler_file_lock import LOCK_EX, LOCK_NB, LOCK_UN, flock
 import hashlib
 import json
 import os
@@ -64,13 +67,13 @@ def staging_key_guard(root: str | Path, key: tuple):
     handle = open(lock_path, "a+")
     try:
         try:
-            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            flock(handle, LOCK_EX | LOCK_NB)
         except BlockingIOError:
             yield False
             return
         try:
             yield True
         finally:
-            fcntl.flock(handle, fcntl.LOCK_UN)
+            flock(handle, LOCK_UN)
     finally:
         handle.close()

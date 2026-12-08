@@ -19,6 +19,7 @@ class DispatchCommandDeps:
     sync_completed_results_outside_lock: Callable[[], Any]
     running_probe_snapshot_outside_lock: Callable[[str], tuple[dict, set]]
     terminal_diagnostics_snapshot_outside_lock: Callable[[Any, Any, str], dict]
+    dispatch_artifact_probes_outside_lock: Callable[..., Any]
     eta_tail_snapshot_outside_lock: Callable[[str], tuple[dict, set]]
     probe_all: Callable[[], list]
     update_running_tasks: Callable[..., Any]
@@ -211,6 +212,9 @@ def run_dispatch_command(args, *, deps: DispatchCommandDeps) -> None:
     except Exception as exc:
         _notify_error(deps, "launch_staging_error_outer", exc)
 
+    artifact_probes = deps.dispatch_artifact_probes_outside_lock(
+        "dispatch:dispatch-artifacts", task_ids=target_task_ids or None,
+    )
     with deps.state_lock(timeout_s=lock_timeout, purpose="dispatch:main"):
         state = deps.load_state()
         if not targeted_dispatch:
@@ -242,6 +246,7 @@ def run_dispatch_command(args, *, deps: DispatchCommandDeps) -> None:
             nodes,
             target_task_ids=target_task_ids or None,
             defer_launches=deps.defer_launch_outside_lock,
+            artifact_probes=artifact_probes,
         )
         deps.save_state(state)
 

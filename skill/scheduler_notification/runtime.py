@@ -3,6 +3,10 @@ from __future__ import annotations
 import os
 from pathlib import Path
 from typing import Any, Mapping
+try:
+    from scheduler_state.processes import pid_alive
+except ModuleNotFoundError:
+    from ..scheduler_state.processes import pid_alive
 
 
 def _ns(namespace: Mapping[str, Any], name: str) -> Any:
@@ -17,11 +21,7 @@ def build_notify_runtime_exports(namespace: dict[str, Any]) -> dict[str, Any]:
     }
 
     def _pid_alive(pid):
-        try:
-            os.kill(pid, 0)
-            return True
-        except (OSError, ProcessLookupError):
-            return False
+        return pid_alive(pid)
 
     def _notify_deps():
         return _ns(namespace, "_build_notify_deps")(namespace)

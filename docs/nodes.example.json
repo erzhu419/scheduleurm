@@ -19,5 +19,29 @@
     "remote_workspace_root": "/srv/scheduleurm/work",
     "remote_path_prefixes": ["/ABS/PATH/TO/PROJECTS"],
     "capabilities": ["cpu", "cuda", "torch_cuda", "jax_cuda"]
+  },
+  "hpc-node001": {
+    "host": "hpc-login",
+    "slurm_lease": true,
+    "slurm_lease_node": "node001",
+    "slurm_lease_partition": "cpu",
+    "slurm_lease_qos": "research",
+    "slurm_lease_cpus_per_slot": 1,
+    "slurm_lease_max_total_cpus": 48,
+    "slurm_lease_max_jobs": 8,
+    "slurm_lease_chunk_cpus": 8,
+    "slurm_lease_idle_timeout_s": 180,
+    "slurm_lease_root": "~/scheduleurm_work/.slurm_leases",
+    "remote_workspace_root": "/home/YOUR_USER/scheduleurm_work",
+    "remote_path_prefixes": ["/ABS/PATH/TO/PROJECTS"],
+    "cpu_cores": 96,
+    "reserved_cpu_cores": 1,
+    "ram_mb": 0,
+    "ram_headroom_frac": 0.1,
+    "max_vram_per_task": 0,
+    "cpu_slot_accounting": true,
+    "shared_workspace_group": "hpc-shared-home",
+    "disable_auto_adopt": true,
+    "capabilities": ["cpu"]
   }
 }

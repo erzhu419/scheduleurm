@@ -14,6 +14,7 @@ from scheduler_resource.estimates import ResourceEstimateDeps
 from scheduler_watch.command import WatchCommandDeps
 from scheduler_watch.iteration import WatchIterationDeps
 from scheduler_watch.state_phase import WatchStatePhaseDeps
+from scheduler_watch.watcher_state import pid_cmdline_is_watcher
 
 
 def _ns(namespace: Mapping[str, Any], name: str) -> Any:
@@ -193,6 +194,7 @@ def build_dispatch_command_deps(namespace: Mapping[str, Any]) -> DispatchCommand
         terminal_diagnostics_snapshot_outside_lock=_ns(
             namespace, "_terminal_diagnostics_snapshot_outside_lock"
         ),
+        dispatch_artifact_probes_outside_lock=_ns(namespace, "_dispatch_artifact_probes_outside_lock"),
         eta_tail_snapshot_outside_lock=_ns(namespace, "_eta_tail_snapshot_outside_lock"),
         probe_all=_ns(namespace, "probe_all"),
         probe_all_cached=_ns(namespace, "probe_all_cached"),
@@ -255,6 +257,7 @@ def build_watch_command_deps(namespace: Mapping[str, Any]) -> WatchCommandDeps:
         sleep=time_mod.sleep,
         start_eta_periodic_refresh=_ns(namespace, "_start_eta_periodic_refresh"),
         stop_eta_periodic_refresh=_ns(namespace, "_stop_eta_periodic_refresh"),
+        is_watcher_pid=pid_cmdline_is_watcher,
     )
 
 
@@ -264,7 +267,6 @@ def build_watch_iteration_deps(namespace: Mapping[str, Any]) -> WatchIterationDe
     watcher_state = _ns(namespace, "WATCHER_STATE")
     return WatchIterationDeps(
         watch_respects_dispatch_intent=_ns(namespace, "WATCH_RESPECTS_DISPATCH_INTENT"),
-        auto_adopt_interval_s=_ns(namespace, "AUTO_ADOPT_INTERVAL_S"),
         defer_launch_outside_lock=_ns(namespace, "DEFER_LAUNCH_OUTSIDE_LOCK"),
         archive_age_days=_ns(namespace, "ARCHIVE_AGE_DAYS"),
         resource_log_interval_s=_ns(namespace, "RESOURCE_LOG_INTERVAL_S"),
@@ -284,16 +286,15 @@ def build_watch_iteration_deps(namespace: Mapping[str, Any]) -> WatchIterationDe
             namespace,
             "_stage_launch_candidates_outside_lock",
         )(background=True),
-        probe_all=_ns(namespace, "probe_all"),
-        probe_all_cached=_ns(namespace, "probe_all_cached"),
-        watch_probe_cache_max_age_s=_ns(namespace, "WATCH_PROBE_CACHE_MAX_AGE_S"),
-        watch_pre_dispatch_probe_max_age_s=_ns(
-            namespace, "WATCH_PRE_DISPATCH_PROBE_MAX_AGE_S"
-        ),
+        start_watch_capacity_probes=_ns(namespace, "_start_watch_capacity_probes"),
+        watch_capacity_samples=_ns(namespace, "_watch_capacity_samples"),
+        request_watch_staging=_ns(namespace, "_request_watch_staging"),
         prefetch_resume_scans_outside_lock=_ns(namespace, "_prefetch_resume_scans_outside_lock"),
-        collect_external_task_probe_data=_ns(namespace, "_collect_external_task_probe_data"),
-        running_probe_snapshot_outside_lock=_ns(namespace, "_running_probe_snapshot_outside_lock"),
-        terminal_diagnostics_snapshot_outside_lock=_ns(namespace, "_terminal_diagnostics_snapshot_outside_lock"),
+        poll_watch_auto_adopt=_ns(namespace, "_poll_watch_auto_adopt"),
+        start_watch_running_probes=_ns(namespace, "_start_watch_running_probes"),
+        take_watch_running_probes=_ns(namespace, "_take_watch_running_probes"),
+        start_watch_artifact_probes=_ns(namespace, "_start_watch_artifact_probes"),
+        watch_artifact_probe_snapshot=_ns(namespace, "_watch_artifact_probe_snapshot"),
         eta_refresh_due=_ns(namespace, "_eta_refresh_due"),
         start_eta_refresh_background=_ns(namespace, "_start_eta_refresh_background"),
         record_eta_analysis_tasks=_ns(namespace, "_record_eta_analysis_tasks"),
@@ -315,8 +316,6 @@ def build_watch_iteration_deps(namespace: Mapping[str, Any]) -> WatchIterationDe
         plan_watcher_tick=_ns(namespace, "_plan_watcher_tick"),
         resource_accounting_payload=_ns(namespace, "_resource_accounting_payload"),
         build_heartbeat_payload=_ns(namespace, "_build_heartbeat_payload"),
-        get_last_auto_adopt_at=_ns(namespace, "_get_last_auto_adopt_at"),
-        set_last_auto_adopt_at=_ns(namespace, "_set_last_auto_adopt_at"),
         now=time_mod.time,
         getpid=os_mod.getpid,
         begin_history_batch=_ns(namespace, "_begin_history_batch"),

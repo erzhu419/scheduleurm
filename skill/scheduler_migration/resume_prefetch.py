@@ -7,6 +7,10 @@ import os
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from typing import Any, Callable, Optional
+try:
+    from scheduler_state.processes import pid_alive
+except ModuleNotFoundError:
+    from ..scheduler_state.processes import pid_alive
 
 
 @dataclass(frozen=True)
@@ -29,6 +33,8 @@ class ResumePrefetchDeps:
 
 
 def _owner_process_is_alive(pid: int) -> bool:
+    if os.name == "nt":
+        return pid_alive(pid)
     try:
         os.kill(pid, 0)
     except ProcessLookupError:

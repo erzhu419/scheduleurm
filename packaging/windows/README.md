@@ -1,0 +1,51 @@
+# Scheduleurm Windows x64 安装与升级说明
+
+本压缩包为 Scheduleurm `@VERSION@` 官方 Windows x64 便携版（自带 Python `@PYTHON_VERSION@` 及终端界面、MCP 依赖），适用于 Windows 10/11 x64，可离线安装或原地升级。
+
+## 重要更新（@VERSION@）
+
+- **Slurm Lease 零 sudo 调度后端**：支持通过普通用户 Slurm 租约作业（`sbatch` + 共享 NFS 协调池）向 HPC 计算节点派发任务。所有任务均运行在 Slurm 作业 cgroup/cpuset 中，**在 `squeue` / Slurm 中完全可见，不再产生脱离 Slurm 的影子任务**。
+- **多端共享租约**：同一账号下的多个 Windows / Linux / WSL 客户端指向同一个共享 NFS `slurm_lease_root` 时，会自动复用已有 Slurm 租约并按 QoS 限额协同核算，空闲超时后自动释放 Slurm 作业。
+- **非阻塞 Watcher 探测与 TUI 租约视图**：Watcher 并发采集节点与运行态，TUI 节点栏实时展示 `lease=...` 租约状态。
+- **支持原地升级**：若本机已安装旧版（如 `0.1.0+win.4`），直接关闭 watcher / TUI / MCP 后运行 `install.cmd` 即可原地升级，**自动保留 `state\` 下的 `nodes.json`、`queue.json`、历史和日志**。
+
+## 全新安装 / 原地升级
+
+1. 将 ZIP **全部解压**（不要在压缩包预览窗口里直接运行）。
+2. 如为升级旧版本，先关闭正在运行的 `start-watcher.cmd`、`open-tui.cmd` 以及已连接该目录的 Codex/MCP 进程。
+3. 双击 `install.cmd`，按当前用户安装/升级到 `%LOCALAPPDATA%\Scheduleurm`（无需管理员权限）。如需自定义目录，在 PowerShell 中运行 `.\install.cmd -InstallDir "D:\Apps\Scheduleurm"`。
+4. 从开始菜单打开 **Scheduleurm**，或运行安装目录里的 `open-tui.cmd`。首次安装的节点表为空，界面可直接打开；配置节点后即可派发。
+5. 如需命令行，在安装目录打开 PowerShell，运行 `.\scheduleurm.cmd status --readonly`。
+
+## 配置节点与 Slurm Lease（HPC 集群必读）
+
+连接 Linux 服务器前，请确保已启用 Windows OpenSSH 客户端，并在 `%USERPROFILE%\.ssh\config` 中配置自己的 SSH 别名与免密登录（先用 `ssh -o BatchMode=yes hpc-login true` 验证通过）。
+
+参考安装目录里的 `nodes.example.json` 修改 `state\nodes.json`：
+
+- **普通 SSH Linux 节点**：参考 `compute-a` 示例配置 `host`、`cpu_cores`、`ram_headroom_mb` 和 `capabilities`。
+- **Slurm 管控的 HPC 计算节点（推荐 / 禁止影子任务环境必需）**：参考 `hpc-node001` 示例：
+  - 将 `host` 设为登录节点的 SSH 别名（可配合 `ssh_proxy_jump` / `ssh_proxy_jumps`）。
+  - **删除旧版配置中的 `sudo_ssh_host` / `sudo_ssh_run_as`**。
+  - 设置 `"slurm_lease": true`、`"slurm_lease_node": "node001"`（对应 Slurm 节点名）、`"slurm_lease_partition": "cpu"`、`"slurm_lease_qos": "research"`（如集群无需指定 QoS 可设为 `""`）、`"slurm_lease_max_total_cpus": 48`。
+  - 设置 `"slurm_lease_root"` 指向集群共享 NFS 目录（如 `"/home/YOUR_USER/scheduleurm_work/.slurm_leases"` 或 `"~/scheduleurm_work/.slurm_leases"`；同账号多人共用时填相同路径即可共享租约池）。
+  - 若集群登录节点默认 `$PATH` 不含 Slurm 命令，可额外填写 `"slurm_bin_dir"`（例如 `"/cm/shared/apps/slurm/19.05.7/bin"`；未填时也会自动搜索 `$PATH` 及 `/cm/shared/apps/slurm/*/bin`）。
+
+节点配置更改后重新打开界面或重启 watcher。需要自动派发时，双击 `start-watcher.cmd` 并保留窗口；也可用 `.\scheduleurm.cmd dispatch` 手动派发。安装时不会启用开机自启。
+
+每台电脑各自保存队列、历史和日志。新装不会继承发送方的节点、SSH 配置或任务。结果目录自动回传及自动跨节点迁移默认关闭（可通过环境变量覆盖）。
+
+## 可选 Codex / MCP 集成
+
+在安装目录打开 PowerShell 运行下列命令，再重新打开客户端。已有同名 MCP 时，先用 `codex mcp list` 检查：
+
+```powershell
+$here = (Get-Location).Path
+codex mcp add scheduleurm -- (Join-Path $here 'runtime\python.exe') -X utf8 -B (Join-Path $here 'run.py') --mcp
+```
+
+## 卸载
+
+停止 watcher 和界面，备份所需的 `state` 目录，删除安装目录和开始菜单快捷方式；如注册过 MCP，运行 `codex mcp remove scheduleurm` 移除。
+
+[Scheduleurm 项目](https://github.com/erzhu419/scheduleurm)（MIT）；许可证位于安装目录的 `LICENSE-Scheduleurm.txt`、`runtime\LICENSE.txt` 和 `runtime\Lib\site-packages` 下对应软件包的许可证文件。

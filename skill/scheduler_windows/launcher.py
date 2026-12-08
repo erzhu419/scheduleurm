@@ -8,6 +8,7 @@ import base64, ctypes, json, os, subprocess, sys, time
 from ctypes import wintypes
 
 CREATE_NEW_PROCESS_GROUP = 0x00000200
+CREATE_NO_WINDOW = 0x08000000
 TH32CS_SNAPPROCESS = 0x00000002
 TH32CS_SNAPTHREAD = 0x00000004
 INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
@@ -164,9 +165,9 @@ def main():
         if cpu_plan:
             log.write(("scheduleurm cpu-plan %s\n" % json.dumps(cpu_plan, sort_keys=True)).encode())
         if payload.get("argv"):
-            proc = subprocess.Popen(payload["argv"], cwd=cwd, env=env, stdout=log, stderr=subprocess.STDOUT, creationflags=CREATE_NEW_PROCESS_GROUP)
+            proc = subprocess.Popen(payload["argv"], cwd=cwd, env=env, stdout=log, stderr=subprocess.STDOUT, creationflags=CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW)
         else:
-            proc = subprocess.Popen(payload["cmdline"], cwd=cwd, env=env, stdout=log, stderr=subprocess.STDOUT, shell=True, creationflags=CREATE_NEW_PROCESS_GROUP)
+            proc = subprocess.Popen(payload["cmdline"], cwd=cwd, env=env, stdout=log, stderr=subprocess.STDOUT, shell=True, creationflags=CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW)
         log.write(("scheduleurm child pid=%s auto_pin=%s\n" % (proc.pid, payload.get("auto_pin"))).encode())
         assigned = {}
         next_slot = 0
@@ -227,13 +228,16 @@ if __name__ == "__main__":
 
 
 WINDOWS_DETACHER = r'''
-import os, subprocess, sys
+import os, subprocess, sys, time
 
 py, launcher, payload, outp, errp, pidp = sys.argv[1:7]
 CREATE_NEW_PROCESS_GROUP = 0x00000200
 DETACHED_PROCESS = 0x00000008
 CREATE_BREAKAWAY_FROM_JOB = 0x01000000
 flags = CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS | CREATE_BREAKAWAY_FROM_JOB
+is_local = len(sys.argv) > 7 and sys.argv[7] == "--local"
+if is_local:
+    flags = CREATE_NEW_PROCESS_GROUP | 0x08000000  # CREATE_NO_WINDOW
 os.makedirs(os.path.dirname(outp), exist_ok=True)
 os.makedirs(os.path.dirname(pidp), exist_ok=True)
 out = open(outp, "ab", buffering=0)
@@ -246,7 +250,25 @@ p = subprocess.Popen(
     close_fds=True,
     creationflags=flags,
 )
-with open(pidp, "w", encoding="ascii") as f:
-    f.write(str(p.pid))
-print("PID=" + str(p.pid))
+if is_local:
+    # Windows venv python.exe may be a redirector. The wrapper records its
+    # actual PID; Popen.pid can identify only the short-lived redirector.
+    deadline = time.monotonic() + 10
+    actual_pid = ""
+    while time.monotonic() < deadline:
+        try:
+            with open(pidp, encoding="ascii") as f:
+                actual_pid = f.read().strip()
+        except OSError:
+            pass
+        if actual_pid.isdigit():
+            break
+        time.sleep(0.05)
+    if not actual_pid.isdigit():
+        raise RuntimeError("local Windows wrapper did not publish its PID; see " + errp)
+    print("PID=" + actual_pid)
+else:
+    with open(pidp, "w", encoding="ascii") as f:
+        f.write(str(p.pid))
+    print("PID=" + str(p.pid))
 '''

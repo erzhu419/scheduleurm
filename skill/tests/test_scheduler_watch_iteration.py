@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from contextlib import contextmanager
+from dataclasses import replace
 from types import SimpleNamespace
 
 from skill.scheduler_watch_iteration import WatchIterationDeps, run_watch_iteration
@@ -59,7 +60,6 @@ def _deps(
     watch_state=None,
     intent=None,
     probe_data=None,
-    last_auto_adopt_at=0.0,
     now_values=None,
     recover_count=0,
     launch_events=None,
@@ -70,7 +70,6 @@ def _deps(
     state = state if state is not None else {"tasks": []}
     watch_state = watch_state if watch_state is not None else _watch_state()
     now_iter = iter(now_values or [100.0] * 100)
-    last_holder = {"value": last_auto_adopt_at}
     launch_events = launch_events if launch_events is not None else None
     post_launch_state = post_launch_state if post_launch_state is not None else state
     tick = tick or SimpleNamespace(state={"tick": True}, emit_resource_log=False, emit_heartbeat=False, dirty=False)
@@ -97,7 +96,6 @@ def _deps(
 
     return WatchIterationDeps(
         watch_respects_dispatch_intent=True,
-        auto_adopt_interval_s=60.0,
         defer_launch_outside_lock=True,
         archive_age_days=7.0,
         resource_log_interval_s=60.0,
@@ -113,15 +111,21 @@ def _deps(
         preload_docker_images_outside_lock=lambda: calls.append(("preload", None)),
         stage_migration_candidates_outside_lock=lambda **kwargs: calls.append(("stage_migration", kwargs)),
         stage_launch_candidates_outside_lock=lambda: calls.append(("stage_launch", None)),
-        probe_all=lambda: calls.append(("probe_all", None)) or [{"name": "n1", "alive": True}],
+        start_watch_capacity_probes=lambda: calls.append(("start_capacity",)) or True,
+        watch_capacity_samples=lambda **kwargs: (
+            calls.append(("capacity", kwargs)) or [{"name": "n1", "alive": True}]
+        ),
+        request_watch_staging=lambda work: work(),
         prefetch_resume_scans_outside_lock=lambda nodes: calls.append(
             ("prefetch_resume", list(nodes))
         ),
-        collect_external_task_probe_data=lambda **kwargs: calls.append(("auto_probe", kwargs)) or probe_data,
-        running_probe_snapshot_outside_lock=lambda purpose: calls.append(("running_probe", purpose)) or ({"r": 1}, {"t1"}),
-        terminal_diagnostics_snapshot_outside_lock=lambda results, ids, purpose: (
-            calls.append(("terminal_diag", results, ids, purpose)) or {"diag": 1}
+        poll_watch_auto_adopt=lambda nodes: calls.append(("auto_probe", nodes)) or probe_data,
+        start_watch_running_probes=lambda: calls.append(("start_running_probes",)) or True,
+        take_watch_running_probes=lambda state_arg: (
+            calls.append(("take_running_probes", state_arg)) or ({"r": 1}, {"t1"}, {"diag": 1})
         ),
+        start_watch_artifact_probes=lambda: calls.append(("dispatch_artifacts",)),
+        watch_artifact_probe_snapshot=lambda: SimpleNamespace(results={}),
         eta_refresh_due=lambda state_arg: True,
         start_eta_refresh_background=lambda: calls.append(("eta_background", None)) or True,
         watch_phase_recorder_factory=lambda warn_s: calls.append(("recorder", warn_s)) or _Recorder(
@@ -151,8 +155,6 @@ def _deps(
         plan_watcher_tick=lambda me, **kwargs: calls.append(("plan_tick", me, kwargs)) or tick,
         resource_accounting_payload=lambda state_arg, nodes: calls.append(("resource_payload", state_arg, nodes)) or {"resource": True},
         build_heartbeat_payload=lambda state_arg, nodes: calls.append(("heartbeat_payload", state_arg, nodes)) or {"heartbeat": True},
-        get_last_auto_adopt_at=lambda: last_holder["value"],
-        set_last_auto_adopt_at=lambda value: calls.append(("set_last_auto", value)) or last_holder.__setitem__("value", value),
         now=lambda: next(now_iter),
         getpid=lambda: 1234,
         begin_history_batch=lambda: calls.append(("history_begin", None)),
@@ -179,7 +181,56 @@ def test_dispatch_intent_skips_without_preflight_or_state_lock():
         ),
     ]
     assert all(call[0] != "lock_enter" for call in calls)
-    assert all(call[0] != "probe_all" for call in calls)
+    assert all(call[0] != "start_capacity" for call in calls)
+
+
+def test_cpu_shadow_uses_saved_commitments_before_ssh_and_expires_old_probes(tmp_path):
+    calls = []
+    state = {
+        "tasks": [
+            {"status": "running", "node": "node001", "origin": "scheduleurm",
+             "cpu_cores": 2, "cpu_declared_cores": 3},
+            {"status": "launching", "assigned_node": "node001", "origin": "scheduleurm",
+             "cpu_cores": 4},
+            {"status": "running", "node": "node001", "origin": "scheduleurm",
+             "slurm_job_id": 123, "cpu_cores": 48},
+            {"status": "running", "node": "node001", "origin": "scheduleurm",
+             "auto_adopted": True, "cpu_cores": 12},
+            {"status": "running", "node": "node003", "origin": "scheduleurm",
+             "cpu_cores": 1},
+        ]
+    }
+    deps = _deps(calls, state=state)
+    nodes = [
+        {"name": name, "alive": True, "total_cpu": 96, "cores": 192,
+         "cpu_probe_started_at": ts, "loadavg": 95, "free_cpu": 1}
+        for name, ts in (("node001", 90), ("node002", 85), ("node003", -100))
+    ]
+    nodes.append({**nodes[0], "name": "node004", "transport_waiting": True})
+    tsv = tmp_path / "external-cpu.tsv"
+
+    @contextmanager
+    def state_lock(**kwargs):
+        with deps.state_lock(**kwargs):
+            yield
+            if kwargs.get("purpose") == "watch:main":
+                assert not tsv.exists()
+
+    def execute_deferred(events, **_kwargs):
+        assert tsv.read_text() == "node001 14\nnode002 0\n"
+        return events
+
+    run_watch_iteration(
+        SimpleNamespace(ignore_dispatch_intent=False, cpu_shadow_dir=tmp_path),
+        deps=replace(deps, state_lock=state_lock, watch_capacity_samples=lambda **kwargs: list(nodes),
+                     execute_deferred_launches=execute_deferred),
+    )
+    snapshot = json.loads((tmp_path / "cpu-shadow.json").read_text())
+    assert tsv.stat().st_mtime == 85
+    assert snapshot["nodes"][0]["launching_physical_cpus"] == 4
+    assert snapshot["nodes"][0]["running_physical_cpus"] == 3
+    assert snapshot["nodes"][2]["running_physical_cpus"] == 1
+    assert snapshot["nodes"][2]["external_logical_cpus"] is None
 
 
 def test_dispatch_intent_rechecked_after_preflight_before_state_lock():
@@ -194,7 +245,7 @@ def test_dispatch_intent_rechecked_after_preflight_before_state_lock():
     run_watch_iteration(SimpleNamespace(ignore_dispatch_intent=False), deps=deps)
 
     names = [call[0] for call in calls]
-    assert "probe_all" in names
+    assert "start_capacity" in names
     assert any(
         call[0] == "notify"
         and call[1] == "watch_skipped_for_dispatch_intent"
@@ -229,17 +280,15 @@ def test_terminal_state_phase_runs_before_slow_staging_and_notifications_after()
             watch_state=watch_state,
             probe_data={"probe": True},
             recover_count=2,
-            last_auto_adopt_at=0.0,
             now_values=[100.0] * 100,
         ),
     )
 
     names = [call[0] for call in calls]
-    assert names.index("preload") < names.index("probe_all")
-    assert names.index("eta_background") < names.index("probe_all")
-    assert names.index("probe_all") < names.index("running_probe")
+    assert names.index("start_capacity") < names.index("preload") < names.index("capacity")
+    assert names.index("start_running_probes") < names.index("capacity")
     auto_probe = next(call for call in calls if call[0] == "auto_probe")
-    assert auto_probe[1] == {"eligible_node_names": {"n1"}}
+    assert auto_probe[1] == [{"name": "n1", "alive": True}]
     assert names.index("run_phase") < names.index("stage_launch")
     assert names.index("eta_background") < names.index("stage_launch")
     assert names.index("prefetch_resume") < names.index("stage_launch")
@@ -248,13 +297,14 @@ def test_terminal_state_phase_runs_before_slow_staging_and_notifications_after()
         i for i, call in enumerate(calls)
         if call[0] == "lock_enter" and call[1].get("purpose") == "watch:main"
     )
-    assert names.index("running_probe") < main_lock_index
+    assert names.index("start_running_probes") < main_lock_index < names.index("take_running_probes")
+    assert names.index("dispatch_artifacts") < main_lock_index
     assert main_lock_index < names.index("stage_launch")
     run_phase = next(call for call in calls if call[0] == "run_phase")
     assert run_phase[3]["defer_eta_refresh"] is True
+    assert run_phase[3]["artifact_probes"].results == {}
     assert run_phase[3]["eta_tail_outputs"] is None
     assert run_phase[3]["eta_tail_ids"] is None
-    assert ("set_last_auto", 100.0) in calls
     assert any(call[0] == "notify" and call[1] == "task_auto_adopted" for call in calls)
     assert any(call[0] == "notify" and call[1] == "archived_terminal_tasks" for call in calls)
     assert names.index("sync_results") < names.index("tend_claims")
@@ -305,88 +355,33 @@ def test_watch_records_eta_lifecycle_outside_main_state_lock():
     assert names.index("eta_analysis") < names.index("stage_launch")
 
 
-def test_watch_refreshes_stale_probe_immediately_before_dispatch_state_phase():
+def test_watch_consumes_only_fresh_capacity_at_dispatch():
     calls = []
     probes = []
 
-    def cached_probe(*, max_age_s):
-        probes.append(max_age_s)
-        if len(probes) == 1:
-            return [{
-                "name": "n1",
-                "snapshot": "initial",
-                "probe_fallback": "stale_node_probe_cache",
-            }]
-        return [{"name": "n1", "snapshot": "pre-dispatch"}]
+    def capacity(*, consume=False):
+        probes.append(consume)
+        return [{"name": "n2" if consume else "n1", "alive": True}]
 
     deps = _deps(calls, state={"tasks": [{"id": "q1", "status": "queued"}]})
-    deps = WatchIterationDeps(
-        **{
-            **deps.__dict__,
-            "probe_all_cached": cached_probe,
-            "watch_probe_cache_max_age_s": 30,
-            "watch_pre_dispatch_probe_max_age_s": 10,
-        }
-    )
+    deps = replace(deps, watch_capacity_samples=capacity)
 
     run_watch_iteration(SimpleNamespace(ignore_dispatch_intent=True), deps=deps)
 
-    assert probes == [30, 10]
+    assert probes == [False, True]
     run_phase = next(call for call in calls if call[0] == "run_phase")
-    assert run_phase[2] == [{"name": "n1", "snapshot": "pre-dispatch"}]
+    assert run_phase[2] == [{"name": "n2", "alive": True}]
 
 
-def test_watch_skips_strict_predispatch_probe_without_queued_work():
+def test_watch_keeps_running_checks_when_no_capacity_is_ready():
     calls = []
-    probes = []
-
-    def cached_probe(*, max_age_s):
-        probes.append(max_age_s)
-        return [{
-            "name": "n1",
-            "snapshot": "cached",
-            "probe_fallback": "stale_node_probe_cache",
-        }]
-
-    deps = _deps(calls, state={"tasks": [{"id": "r1", "status": "running"}]})
-    deps = WatchIterationDeps(
-        **{
-            **deps.__dict__,
-            "probe_all_cached": cached_probe,
-            "watch_probe_cache_max_age_s": 30,
-            "watch_pre_dispatch_probe_max_age_s": 10,
-        }
-    )
+    deps = replace(_deps(calls), watch_capacity_samples=lambda **kwargs: [])
 
     run_watch_iteration(SimpleNamespace(ignore_dispatch_intent=True), deps=deps)
 
-    assert probes == [30]
-    assert ("shared_snapshot", "watch:pre-dispatch-pending-snapshot") in calls
-
-
-def test_watch_never_repeats_live_node_probe_in_same_iteration():
-    calls = []
-    probes = []
-
-    def cached_probe(*, max_age_s):
-        probes.append(max_age_s)
-        return [{"name": "n1", "snapshot": "live"}]
-
-    deps = _deps(calls)
-    deps = WatchIterationDeps(
-        **{
-            **deps.__dict__,
-            "probe_all_cached": cached_probe,
-            "watch_probe_cache_max_age_s": 30,
-            "watch_pre_dispatch_probe_max_age_s": 10,
-        }
-    )
-
-    run_watch_iteration(SimpleNamespace(ignore_dispatch_intent=True), deps=deps)
-
-    assert probes == [30]
     run_phase = next(call for call in calls if call[0] == "run_phase")
-    assert run_phase[2] == [{"name": "n1", "snapshot": "live"}]
+    assert run_phase[2] == []
+    assert run_phase[3]["running_probe_ids"] == {"t1"}
 
 
 def test_watch_passes_dead_tasks_without_terminal_diagnostics_to_state_phase():
@@ -401,13 +396,8 @@ def test_watch_passes_dead_tasks_without_terminal_diagnostics_to_state_phase():
     deps = WatchIterationDeps(
         **{
             **deps.__dict__,
-            "running_probe_snapshot_outside_lock": lambda purpose: (
-                calls.append(("running_probe", purpose))
-                or (probe_results, {"alive", "dead1", "dead2"})
-            ),
-            "terminal_diagnostics_snapshot_outside_lock": lambda results, ids, purpose: (
-                calls.append(("terminal_diag", results, ids, purpose))
-                or {"dead1": {"diagnosis": {"reason": "done"}}}
+            "take_watch_running_probes": lambda _state: (
+                probe_results, {"alive", "dead1", "dead2"}, {"dead1": {"diagnosis": {"reason": "done"}}}
             ),
         }
     )
@@ -423,24 +413,9 @@ def test_watch_passes_dead_tasks_without_terminal_diagnostics_to_state_phase():
     )
 
 
-def test_auto_adopt_probe_error_throttles_and_runs_state_phase_without_adopt():
+def test_pending_auto_adopt_does_not_block_state_phase():
     calls = []
-
-    def raising_deps():
-        deps = _deps(calls, last_auto_adopt_at=0.0, now_values=[100.0] * 100)
-        return WatchIterationDeps(
-            **{
-                **deps.__dict__,
-                "collect_external_task_probe_data": (
-                    lambda **_kwargs: (_ for _ in ()).throw(RuntimeError("boom"))
-                ),
-            }
-        )
-
-    run_watch_iteration(SimpleNamespace(ignore_dispatch_intent=True), deps=raising_deps())
-
-    assert any(call[0] == "notify" and call[1] == "auto_adopt_probe_error_outer" for call in calls)
-    assert ("set_last_auto", 100.0) in calls
+    run_watch_iteration(SimpleNamespace(ignore_dispatch_intent=True), deps=_deps(calls))
     run_phase = next(call for call in calls if call[0] == "run_phase")
     assert run_phase[3]["should_auto_adopt"] is False
     assert run_phase[3]["auto_adopt_probe_data"] is None
@@ -532,7 +507,7 @@ def test_watch_publishes_in_cycle_progress_without_advancing_heartbeat():
     ]
     phases = [state["phase"] for state in progress_states]
     assert phases[0] == "preflight"
-    assert "running_task_probe" in phases
+    assert "state_update_and_dispatch_plan" in phases
     assert "state:load_state" in phases
     assert "state:phase_inside" in phases
     assert "launching" in phases

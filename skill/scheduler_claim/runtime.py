@@ -64,7 +64,11 @@ class ClaimManager:
         try:
             host = os.uname().nodename
         except Exception:
-            host = "unknown"
+            try:
+                import socket as _socket
+                host = _socket.gethostname() or "unknown"
+            except Exception:
+                host = "unknown"
         try:
             import uuid as _uuid
             new_id = f"{host}:{_uuid.uuid4().hex[:12]}"

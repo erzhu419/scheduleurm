@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import json
-import fcntl
+try:
+    from scheduler_file_lock import LOCK_EX, LOCK_SH, LOCK_UN, flock
+except ModuleNotFoundError:
+    from ..scheduler_file_lock import LOCK_EX, LOCK_SH, LOCK_UN, flock
 import os
 import time as time_module
 from dataclasses import dataclass
@@ -42,7 +45,7 @@ def _latest_escalations_locked(path: Path) -> dict[str, dict]:
     latest: dict[str, dict] = {}
     if not path.exists():
         return latest
-    for line in path.read_text().splitlines():
+    for line in path.read_text(encoding="utf-8").splitlines():
         try:
             record = json.loads(line)
         except Exception:
@@ -56,12 +59,12 @@ def _latest_escalations_locked(path: Path) -> dict[str, dict]:
 def latest_escalations(path: Path) -> dict[str, dict]:
     path.parent.mkdir(parents=True, exist_ok=True)
     lock_path = _escalation_lock_path(path)
-    with open(lock_path, "a+") as lock_fh:
-        fcntl.flock(lock_fh, fcntl.LOCK_SH)
+    with open(lock_path, "a+", encoding="utf-8") as lock_fh:
+        flock(lock_fh, LOCK_SH)
         try:
             return _latest_escalations_locked(path)
         finally:
-            fcntl.flock(lock_fh, fcntl.LOCK_UN)
+            flock(lock_fh, LOCK_UN)
 
 
 def _append_escalation_records(path: Path, records: list[dict]) -> None:
@@ -69,16 +72,16 @@ def _append_escalation_records(path: Path, records: list[dict]) -> None:
         return
     path.parent.mkdir(parents=True, exist_ok=True)
     lock_path = _escalation_lock_path(path)
-    with open(lock_path, "a+") as lock_fh:
-        fcntl.flock(lock_fh, fcntl.LOCK_EX)
+    with open(lock_path, "a+", encoding="utf-8") as lock_fh:
+        flock(lock_fh, LOCK_EX)
         try:
-            with open(path, "a") as output:
+            with open(path, "a", encoding="utf-8") as output:
                 for record in records:
                     output.write(json.dumps(record, ensure_ascii=False) + "\n")
                 output.flush()
                 os.fsync(output.fileno())
         finally:
-            fcntl.flock(lock_fh, fcntl.LOCK_UN)
+            flock(lock_fh, LOCK_UN)
 
 
 def _resolved_by_code_staging(record: dict) -> bool:
@@ -102,8 +105,8 @@ def resolve_staged_cwd_escalations(
     path.parent.mkdir(parents=True, exist_ok=True)
     lock_path = _escalation_lock_path(path)
     resolved: list[str] = []
-    with open(lock_path, "a+") as lock_fh:
-        fcntl.flock(lock_fh, fcntl.LOCK_EX)
+    with open(lock_path, "a+", encoding="utf-8") as lock_fh:
+        flock(lock_fh, LOCK_EX)
         try:
             latest = _latest_escalations_locked(path)
             records = []
@@ -126,13 +129,13 @@ def resolve_staged_cwd_escalations(
                 records.append(resolved_record)
                 resolved.append(task_id)
             if records:
-                with open(path, "a") as output:
+                with open(path, "a", encoding="utf-8") as output:
                     for record in records:
                         output.write(json.dumps(record, ensure_ascii=False) + "\n")
                     output.flush()
                     os.fsync(output.fileno())
         finally:
-            fcntl.flock(lock_fh, fcntl.LOCK_UN)
+            flock(lock_fh, LOCK_UN)
     return resolved
 
 
@@ -202,7 +205,7 @@ def fire_heal_session(*, deps: HealSessionDeps) -> bool:
         return True
     except Exception as exc:
         try:
-            with open(deps.heal_fire_log, "a") as fh:
+            with open(deps.heal_fire_log, "a", encoding="utf-8") as fh:
                 fh.write(f"\n[{deps.strftime('%Y-%m-%d %H:%M:%S')}] _fire_heal_session FAILED: {exc}\n")
         except Exception:
             pass

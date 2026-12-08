@@ -51,10 +51,55 @@ jobs:
           /tmp/scheduleurm-release-venv/bin/python -m pip install "${wheels[0]}[mcp,tui]"
       - name: Check installed entry points and isolated task lifecycle
         run: /tmp/scheduleurm-release-venv/bin/python scripts/release_smoke.py
+      - name: Run Slurm lease and cross-platform unit tests
+        run: |
+          /tmp/scheduleurm-release-venv/bin/python -m pip install pytest
+          PYTHONPATH=. /tmp/scheduleurm-release-venv/bin/python -m pytest -q \
+            skill/tests/test_public_node_config.py \
+            skill/tests/test_scheduler_slurm_lease.py \
+            skill/tests/test_windows_compat.py
+
+  build-windows:
+    needs: build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            LICENSE
+            pyproject.toml
+            packaging/windows
+            scripts/build_windows_bundle.py
+            scripts/windows_bundle_smoke.py
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: actions/download-artifact@v4
+        with:
+          name: distributions
+          path: dist
+      - name: Build portable Windows x64 ZIP bundle
+        shell: pwsh
+        run: |
+          $wheel = (Get-ChildItem dist\*.whl | Select-Object -First 1).FullName
+          python scripts/build_windows_bundle.py --wheel $wheel --output-dir dist-win
+      - name: Verify Windows x64 ZIP bundle end-to-end
+        shell: pwsh
+        run: |
+          $version = python -c "import tomllib; print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])"
+          $zip = (Get-ChildItem dist-win\Scheduleurm-*-Windows-x64.zip | Select-Object -First 1).FullName
+          python scripts/windows_bundle_smoke.py --zip $zip --expected-version $version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-bundle
+          path: dist-win/Scheduleurm-*-Windows-x64.zip
+          if-no-files-found: error
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build, test]
+    needs: [build, test, build-windows]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -69,6 +114,10 @@ jobs:
         with:
           name: distributions
           path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-bundle
+          path: dist-win
       - name: Verify tag matches package version
         run: |
           python - <<'PY'
@@ -77,11 +126,21 @@ jobs:
               version = tomllib.load(stream)['project']['version']
           assert os.environ['GITHUB_REF_NAME'] == f'v{version}'
           PY
-      - name: Publish installable release assets
+      - name: Publish Linux/WSL and Windows x64 release assets
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: >-
-          gh release create "$GITHUB_REF_NAME" dist/*.whl dist/*.tar.gz
-          --verify-tag --title "Scheduleurm $GITHUB_REF_NAME"
-          --notes-file packaging/RELEASE_NOTES.md
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" \
+              dist/*.whl dist/*.tar.gz dist-win/Scheduleurm-*-Windows-x64.zip \
+              --clobber
+            gh release edit "$GITHUB_REF_NAME" \
+              --title "Scheduleurm $GITHUB_REF_NAME" \
+              --notes-file packaging/RELEASE_NOTES.md
+          else
+            gh release create "$GITHUB_REF_NAME" \
+              dist/*.whl dist/*.tar.gz dist-win/Scheduleurm-*-Windows-x64.zip \
+              --verify-tag --title "Scheduleurm $GITHUB_REF_NAME" \
+              --notes-file packaging/RELEASE_NOTES.md
+          fi

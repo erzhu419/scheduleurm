@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from threading import Event
 
-from skill.scheduler_probe.all import ProbeAllDeps, probe_all_nodes
+from skill.scheduler_probe import all as probe_module
+from skill.scheduler_probe.all import ProbeAllDeps, WatchCapacityProbes, probe_all_nodes
 
 
 def _deps(
@@ -109,3 +111,30 @@ def test_transport_wait_preserves_known_node_health():
     node = probe_all_nodes(deps=deps)[0]
     assert node["alive"] is True
     assert node["transport_waiting"] is True
+
+
+def test_watch_consumes_fast_node_without_waiting_and_never_uses_stale_capacity(monkeypatch):
+    release = Event()
+    published = Event()
+    clock = [0]
+    monkeypatch.setattr(probe_module, "monotonic", lambda: clock[0])
+    batch = WatchCapacityProbes()
+
+    def sweep(*, publish):
+        publish({"name": "fast", "alive": True})
+        published.set()
+        assert release.wait(3)
+        publish({"name": "slow", "alive": True})
+
+    assert batch.start(sweep, notify=lambda *_a, **_kw: None)
+    try:
+        assert published.wait(3)
+        assert not batch.start(sweep, notify=lambda *_a, **_kw: None)
+        assert batch.samples(consume=True) == [{"name": "fast", "alive": True}]
+        assert batch.samples(consume=True) == []
+    finally:
+        release.set()
+        batch._worker.join(3)
+    assert batch.samples() == [{"name": "fast", "alive": True}, {"name": "slow", "alive": True}]
+    clock[0] = 61
+    assert batch.samples(consume=True) == []

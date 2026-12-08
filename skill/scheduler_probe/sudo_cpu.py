@@ -175,6 +175,7 @@ def probe_sudo_cpu_nodes_batch(names: list[str], *, deps: SudoCpuBatchProbeDeps)
         )
     batch_cmd = "; ".join(pieces)
     remote_cmd = f"bash -lc {shlex.quote(batch_cmd)}"
+    probe_started_at = deps.now()
     try:
         proc = deps.run_ssh_subprocess(
             deps.ssh_base_args_with_proxy("login_hpc", selected_jump) + [remote_cmd],
@@ -210,6 +211,7 @@ def probe_sudo_cpu_nodes_batch(names: list[str], *, deps: SudoCpuBatchProbeDeps)
             continue
         try:
             results[name] = parse_cpu_only_sudo_probe(name, body, node_configs=deps.node_configs)
+            results[name]["cpu_probe_started_at"] = probe_started_at
         except Exception as exc:
             results[name] = {
                 "name": name,

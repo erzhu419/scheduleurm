@@ -152,6 +152,14 @@ def diagnose_terminal(task: dict, *, deps: TerminalDiagnosisDeps) -> dict:
         pattern for pattern in deps.crash_patterns
         if log_pattern_matches(tail_text, pattern)
     ]
+    child_exits = re.findall(
+        r"(?m)^scheduleurm child exit rc=([+-]?\d+) duration_s=(\d+) assigned_processes=\d+\s*$",
+        tail_text,
+    )
+    if child_exits and int(child_exits[-1][0]) != 0:
+        child_rc, child_duration = child_exits[-1]
+        lifetime = int(child_duration)
+        err_matched.insert(0, f"scheduleurm child exit rc={child_rc}")
     evidence_failure = str(terminal_evidence.get("failure_reason") or "")
     if evidence_failure:
         err_matched.append(evidence_failure)

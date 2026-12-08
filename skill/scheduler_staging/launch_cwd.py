@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
-import os
+import fnmatch
 import hashlib
+import os
 import shlex
 import subprocess
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
@@ -102,6 +104,8 @@ class LaunchCwdStagingDeps:
     rsync_path_for_node: Callable[[str, str], str]
     ssh_rsync_shell_for_node: Callable[[str], str]
     relay_ssh_target_for_node: Callable[[str], str]
+    ssh_base_args: Callable[[str], list[str]] | None = None
+    remote_bash_command_for_node: Callable[..., str] | None = None
     run_control_subprocess: Callable[..., Any] = subprocess.run
 
 
@@ -131,6 +135,21 @@ def _du_args(cwd: str, extra_excludes: list | None) -> list[str]:
 
 
 def _probe_local_cwd_size_mb(cwd: str, extra_excludes: list | None) -> int:
+    if os.name == "nt":
+        patterns = [arg.removeprefix("--exclude=") for arg in _du_args(cwd, extra_excludes)[2:-1]]
+        total = 0
+        for directory, children, files in os.walk(cwd):
+            rel = os.path.relpath(directory, cwd)
+            def included(name: str) -> bool:
+                relative = name if rel == "." else f"{rel}/{name}"
+                return not any(fnmatch.fnmatch(name, pattern) or
+                               fnmatch.fnmatch(relative.replace("\\", "/"), pattern)
+                               for pattern in patterns)
+            children[:] = [name for name in children if included(name)]
+            for name in files:
+                if included(name):
+                    total += (Path(directory) / name).stat().st_size
+        return (total + 1024 * 1024 - 1) // (1024 * 1024)
     try:
         result = subprocess.run(
             _du_args(cwd, extra_excludes),
@@ -285,7 +304,7 @@ def stage_input_paths_for_launch(
         remote_path = deps.remote_path_for_node(target_node, source_text)
         _mkdir_remote(target_node, remote_path, deps)
         relay_node = deps.relay_node_for_node(target_node)
-        if relay_node:
+        if relay_node and os.name != "nt":
             ok, msg = _stage_via_relay(
                 source_text, target_node, remote_path, relay_node, size_mb,
                 None, key, deps, use_default_excludes=False,
@@ -485,6 +504,12 @@ def _stage_direct_rsync(
     use_default_excludes: bool = True,
     mark_success: bool = True,
 ) -> tuple[bool, str]:
+    if os.name == "nt":
+        return _stage_direct_tar(
+            cwd, target_node, remote_cwd, cwd_size_mb, extra_excludes, cwd_key,
+            deps, use_default_excludes=use_default_excludes,
+            mark_success=mark_success,
+        )
     args = (
         _rsync_args(extra_excludes)
         if use_default_excludes else ["rsync", "-az", "--partial", "--delete"]
@@ -502,6 +527,62 @@ def _stage_direct_rsync(
     if mark_success:
         deps.mark_stage_success(cwd_key)
     return True, f"synced ({cwd_size_mb}MB)"
+
+
+def _stage_direct_tar(
+    cwd: str,
+    target_node: str,
+    remote_cwd: str,
+    cwd_size_mb: int,
+    extra_excludes: list | None,
+    cwd_key: tuple,
+    deps: LaunchCwdStagingDeps,
+    *,
+    use_default_excludes: bool = True,
+    mark_success: bool = True,
+) -> tuple[bool, str]:
+    """Upload code from a Windows controller with native tar and SSH."""
+    if not remote_cwd.startswith("/"):
+        return False, "Linux staging needs remote_workspace_root and remote_path_prefixes for the local Windows path"
+    if deps.ssh_base_args is None or deps.remote_bash_command_for_node is None:
+        return False, "tar upload unavailable: SSH transport callbacks not configured"
+    command = f"mkdir -p {shlex.quote(remote_cwd)} && tar -xf - -C {shlex.quote(remote_cwd)}"
+    ssh_args = deps.ssh_base_args(target_node) + [
+        deps.remote_bash_command_for_node(
+            target_node, command, timeout=600, forward_stdin=True),
+    ]
+    tar_args = ["tar", "-C", cwd] + tar_exclude_args(
+        extra_excludes, use_default_excludes=use_default_excludes,
+    ) + ["-cf", "-", "."]
+    producer = None
+    try:
+        with tempfile.TemporaryFile() as tar_errors:
+            popen_kwargs = {}
+            if os.name == "nt":
+                popen_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+            producer = subprocess.Popen(tar_args, stdout=subprocess.PIPE, stderr=tar_errors, **popen_kwargs)
+            try:
+                result = deps.run_control_subprocess(
+                    ssh_args, stdin=producer.stdout, capture_output=True, timeout=600,
+                )
+            finally:
+                producer.stdout.close()
+            producer.wait(timeout=30)
+            tar_errors.seek(0)
+            tar_error = tar_errors.read().decode("utf-8", "replace")
+            if result.returncode or producer.returncode:
+                ssh_error = result.stderr or result.stdout or b""
+                if isinstance(ssh_error, bytes):
+                    ssh_error = ssh_error.decode("utf-8", "replace")
+                return False, f"tar upload failed: {(ssh_error or tar_error).strip()[:200]}"
+    except Exception as exc:
+        if producer is not None and producer.poll() is None:
+            producer.kill()
+            producer.wait()
+        return False, f"tar upload failed: {str(exc)[:200]}"
+    if mark_success:
+        deps.mark_stage_success(cwd_key)
+    return True, f"uploaded with tar ({cwd_size_mb}MB)"
 
 
 def stage_cwd_for_launch(
@@ -530,6 +611,15 @@ def stage_cwd_for_launch(
         return _probe_windows_native_cwd(cwd, target_node, cwd_key, deps)
 
     if not Path(cwd).exists():
+        if os.name == "nt" and cwd.startswith("/") and not deps.node_is_windows(target_node):
+            remote_cwd = deps.remote_path_for_node(target_node, cwd)
+            rc, _, err = deps.run_on(
+                target_node, f"test -d {shlex.quote(remote_cwd)}", timeout=10, check=False,
+            )
+            if rc == 0:
+                deps.mark_stage_success(cwd_key)
+                return True, f"remote cwd exists on {target_node}: {remote_cwd}"
+            return False, f"remote cwd missing on {target_node}: {remote_cwd}; {(err or '').strip()[:120]}"
         return False, f"cwd {cwd} does not exist on local; can't seed target {target_node}"
 
     cwd_size_mb = _probe_local_cwd_size_mb(cwd, extra_excludes)
@@ -549,6 +639,10 @@ def stage_cwd_for_launch(
             cwd, target_node, cwd_size_mb, extra_excludes, cwd_key, deps)
 
     remote_cwd = deps.remote_path_for_node(target_node, cwd)
+    if os.name == "nt":
+        return _stage_direct_tar(
+            cwd, target_node, remote_cwd, cwd_size_mb, extra_excludes, cwd_key, deps,
+        )
     _mkdir_remote(target_node, remote_cwd, deps)
 
     if str((deps.node_configs.get(target_node, {}) or {}).get("launch_staging_method") or "") == "code_tar":

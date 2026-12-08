@@ -193,11 +193,13 @@ def build_transport_remote_runtime_exports(namespace: Mapping[str, Any]) -> dict
         node: str,
         shell_cmd: str,
         timeout: Optional[int] = None,
+        forward_stdin: bool = False,
     ) -> str:
         return _remote_bash_command_for_node_impl(
             node,
             shell_cmd,
             timeout=timeout,
+            forward_stdin=forward_stdin,
             deps=_ns(namespace, "_remote_exec_deps")(),
         )
 

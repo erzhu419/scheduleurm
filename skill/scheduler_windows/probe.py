@@ -218,13 +218,21 @@ def _declared_or_probed_total_ram(info: dict, probed_total_ram: int, fallback_fr
 
 def _queue_accounting_fallback(name: str, reason: str, *, deps: WindowsNodeProbeDeps) -> dict:
     """Fallback when live Windows counters time out under heavy CPU load."""
+    info = deps.node_configs.get(name, {})
     try:
-        ping = deps.run_subprocess(
-            deps.ssh_base_args(name) + ["cmd", "/c", "echo", "OK"],
-            capture_output=True,
-            timeout=6,
-        )
-        if ping.returncode != 0 or b"OK" not in (ping.stdout or b""):
+        if name == "local" and info.get("host") is None:
+            rc, out, _ = deps.run_windows_ps(
+                name, "Write-Output 'OK'", timeout=6, check=False,
+            )
+            alive = rc == 0 and "OK" in out.splitlines()
+        else:
+            ping = deps.run_subprocess(
+                deps.ssh_base_args(name) + ["cmd", "/c", "echo", "OK"],
+                capture_output=True,
+                timeout=6,
+            )
+            alive = ping.returncode == 0 and b"OK" in (ping.stdout or b"")
+        if not alive:
             return {
                 "name": name,
                 "alive": False,
@@ -239,7 +247,6 @@ def _queue_accounting_fallback(name: str, reason: str, *, deps: WindowsNodeProbe
             "error": deps.windows_probe_error_hint(name, reason),
         }
 
-    info = deps.node_configs.get(name, {})
     total_cpu, observed_logical = _cheap_observed_cpu_capacity(name, info, deps=deps)
     cap = cheap_windows_host_capacity(name, info, deps=deps)
     probed_total_ram = int(cap.get("total_ram_mb") or 0)

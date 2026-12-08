@@ -117,6 +117,7 @@ def preempt_for_high_priority(state: dict, nodes: list, *, deps: PreemptionDeps)
     now = deps.now()
     evicted = []
     nodes_done = set()
+    probed_nodes = {node.get("name") for node in nodes if node.get("alive", True)}
     reserved_nodes = {
         str(node.get("name"))
         for node in nodes
@@ -126,7 +127,7 @@ def preempt_for_high_priority(state: dict, nodes: list, *, deps: PreemptionDeps)
         if len(evicted) >= deps.max_victims_per_dispatch:
             break
         node_name = hi_task.get("require_node") or hi_task.get("preferred_node")
-        if not node_name or node_name in nodes_done or node_name in reserved_nodes:
+        if node_name not in probed_nodes or node_name in nodes_done or node_name in reserved_nodes:
             continue
         cpu_deficit, ram_deficit = _node_resource_deficit(hi_task, nodes, node_name, deps)
         if cpu_deficit <= 0 and ram_deficit <= 0:

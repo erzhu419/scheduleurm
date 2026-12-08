@@ -27,6 +27,7 @@ class DeferredLaunchDeps:
     execute_launch_intents: Callable[..., list]
     notify: Callable[..., Any]
     commit_deps: LaunchCommitDeps
+    max_workers_per_node: int | None = None
 
 
 def _launch_commit_identity(intent: dict, launched_task: dict) -> tuple[str, str]:
@@ -214,6 +215,7 @@ def execute_deferred_launches(
     return deps.execute_launch_intents(
         events,
         max_workers=deps.max_workers,
+        max_workers_per_node=deps.max_workers_per_node,
         launch_fn=deps.launch,
         commit_fn=_commit_intent,
         batch_commit_fn=_commit_batch,

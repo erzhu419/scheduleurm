@@ -56,21 +56,65 @@ Configure your cluster in `~/.claude/scheduler/nodes.json`, outside the reposito
 
 Requires: Python 3.10+, `nvidia-smi` on each GPU node, passwordless SSH for remotes, optional `systemd --user` for the watcher daemon.
 
-### Package / Release
+### Package / Release (`v0.2.0`)
 
-Install the versioned wheel without cloning the repository:
+#### Linux / WSL (Python 3.10+)
+
+Fresh install:
 
 ```bash
 python3 -m venv ~/.venvs/scheduleurm
 ~/.venvs/scheduleurm/bin/python -m pip install \
-  'scheduleurm[mcp,tui] @ https://github.com/erzhu419/scheduleurm/releases/download/v0.1.1/scheduleurm-0.1.1-py3-none-any.whl'
-~/.venvs/scheduleurm/bin/scheduleurm --help
+  'scheduleurm[mcp,tui] @ https://github.com/erzhu419/scheduleurm/releases/download/v0.2.0/scheduleurm-0.2.0-py3-none-any.whl'
+~/.venvs/scheduleurm/bin/scheduleurm --version
 ```
 
-Configure your nodes as above, then run `scheduleurm watch --interval 60` using
-the installed executable. `scheduleurm-mcp` is the local stdio MCP entry point.
-The package does not start services or change private configuration. See the
-[package guide](packaging/README.md) and [Releases](https://github.com/erzhu419/scheduleurm/releases).
+Upgrade an existing wheel install:
+
+```bash
+~/.venvs/scheduleurm/bin/python -m pip install --upgrade \
+  'scheduleurm[mcp,tui] @ https://github.com/erzhu419/scheduleurm/releases/download/v0.2.0/scheduleurm-0.2.0-py3-none-any.whl'
+~/.venvs/scheduleurm/bin/scheduleurm --version
+# Restart your watcher so it loads the new version:
+systemctl --user restart scheduler   # or restart your manual `scheduleurm watch` process
+```
+
+> **Note for `./install.sh --link` repository installs:** If your machine runs
+> directly from a symlinked git clone (`~/.claude/skills/scheduler -> <repo>/skill`),
+> do **not** run `pip install` — just `git pull` (if tracking `master`) and restart
+> the watcher (`systemctl --user restart scheduler`). If you are already running the
+> latest local checkout with `slurm_lease`, no manual upgrade command is needed.
+
+#### Windows 10/11 x64 (Portable ZIP Bundle — Fresh Install & In-Place Upgrade)
+
+1. Download `Scheduleurm-0.2.0-Windows-x64.zip` from
+   [Releases](https://github.com/erzhu419/scheduleurm/releases) and **extract the
+   entire ZIP** (do not run from inside the Explorer ZIP preview).
+2. **If upgrading** from an older Windows bundle (e.g. `0.1.0-win.4`), stop any
+   running `start-watcher.cmd`, `open-tui.cmd`, and Codex/MCP server pointing to
+   the install folder first.
+3. Double-click `install.cmd` (or run `.\install.cmd -InstallDir "D:\Apps\Scheduleurm"`
+   in PowerShell). It installs or **upgrades in place** to `%LOCALAPPDATA%\Scheduleurm`
+   with bundled Python 3.14, `textual`, `mcp`, and `pywin32` (no admin rights
+   needed), and **preserves `state\` (`nodes.json`, `queue.json`, logs, history)**
+   on upgrade. If `state\nodes.json` still contains legacy `"sudo_ssh_host"` entries,
+   the installer warns you to migrate them to `"slurm_lease": true`.
+4. Launch from the Start Menu (**Scheduleurm**) or `open-tui.cmd`; start automatic
+   dispatch with `start-watcher.cmd`. Optional Codex MCP registration (from the
+   install folder in PowerShell):
+
+```powershell
+$here = (Get-Location).Path
+codex mcp add scheduleurm -- (Join-Path $here 'runtime\python.exe') -X utf8 -B (Join-Path $here 'run.py') --mcp
+```
+
+Configure your nodes as above (including `"slurm_lease": true` for zero-sudo
+Slurm HPC nodes — see [Slurm Lease Backend](#slurm-lease-backend-zero-sudo-hpc)
+below), then run `scheduleurm watch --interval 60` (or `start-watcher.cmd` on
+Windows). `scheduleurm-mcp` is the local stdio MCP entry point. Installing the
+package never starts services or alters private configuration or existing task
+state. See the [package guide](packaging/README.md) and
+[Releases](https://github.com/erzhu419/scheduleurm/releases).
 
 ### Repository / Claude Skill
 
@@ -182,13 +226,68 @@ Clients on other machines and raw SSH calls that bypass this entrypoint are not
 covered by the local shared budget. Transport wait timing is recorded in
 `~/.claude/scheduler/transport_coord/waits.jsonl`.
 
-## Slurm support status
+## Slurm Lease Backend (Zero-Sudo HPC)
 
-New launches are scheduler-managed only. The old Slurm install/submit path has
-been removed because it did not match the current automatic placement workflow.
-Existing historical records with `slurm_job_id` are treated as read-only legacy
-records so old queue/history files can still be inspected, but scheduleurm will
-not submit, cancel, probe, or rebalance new jobs through Slurm.
+On Slurm-managed HPC clusters where out-of-band ("shadow") SSH processes on
+compute nodes are prohibited, Scheduleurm `v0.2.0+` provides **`SlurmLeaseBackend`**
+(`skill/scheduler_slurm_lease/`):
+
+- **All workloads are visible in Slurm (`squeue` / cgroup / cpuset)**: Instead of
+  `sudo ssh nodeXYZ`, Scheduleurm submits normal-user `sbatch` lease jobs on the
+  login node and runs scheduled tasks inside those Slurm allocations.
+- **Zero sudo & automatic multi-client sharing**: Multiple Linux, WSL, and Windows
+  clients sharing a cluster account coordinate through one shared NFS
+  `slurm_lease_root` directory (`flock`), automatically reusing active leases,
+  respecting account QoS CPU/job caps, and letting idle leases exit cleanly after
+  `slurm_lease_idle_timeout_s`.
+- **Windows-safe deployment**: The ~76 KB lease agent/broker deployment payload
+  automatically streams over SSH stdin (`bash -s`) on Windows to stay below
+  Win32's 32,767-char `CreateProcess` command-line limit.
+- **Current scope**: `SlurmLeaseBackend` currently targets CPU compute nodes.
+  Legacy read-only `slurm_job_id` records remain inspectable via
+  `LegacyExternalBackend`; GPU Slurm lease (`--gres=gpu`) is not yet included.
+
+### Migrating HPC Nodes in `nodes.json`
+
+For each Slurm-managed HPC CPU node in `~/.claude/scheduler/nodes.json` (Linux/WSL)
+or `%LOCALAPPDATA%\Scheduleurm\state\nodes.json` (Windows):
+
+1. **Remove** legacy `"sudo_ssh_host"` and `"sudo_ssh_run_as"` fields.
+2. Point `"host"` to your normal-user login node SSH alias (with optional
+   `"ssh_proxy_jump"` / `"ssh_proxy_jumps"`).
+3. Enable `"slurm_lease": true` and configure the Slurm parameters (all clients
+   sharing the same cluster account should use the same NFS `"slurm_lease_root"`):
+
+```json
+"hpc-node001": {
+  "host": "hpc-login",
+  "slurm_lease": true,
+  "slurm_lease_node": "node001",
+  "slurm_lease_partition": "cpu",
+  "slurm_lease_qos": "research",
+  "slurm_lease_cpus_per_slot": 1,
+  "slurm_lease_max_total_cpus": 48,
+  "slurm_lease_max_jobs": 8,
+  "slurm_lease_chunk_cpus": 8,
+  "slurm_lease_idle_timeout_s": 180,
+  "slurm_lease_root": "~/scheduleurm_work/.slurm_leases",
+  "remote_workspace_root": "/home/YOUR_USER/scheduleurm_work",
+  "cpu_cores": 96,
+  "reserved_cpu_cores": 1,
+  "ram_mb": 0,
+  "max_vram_per_task": 0,
+  "cpu_slot_accounting": true,
+  "disable_auto_adopt": true,
+  "capabilities": ["cpu"]
+}
+```
+
+Set `"slurm_lease_qos": ""` if your cluster does not use `--qos`. If Slurm binaries
+are not on the non-interactive login `$PATH`, set `"slurm_bin_dir"` (otherwise
+`$PATH` and `/cm/shared/apps/slurm/*/bin` are checked automatically). Restart the
+watcher (`systemctl --user restart scheduler` or reopen `start-watcher.cmd`) after
+updating `nodes.json`. See [docs/CONFIGURATION.md](docs/CONFIGURATION.md) and
+[docs/nodes.example.json](docs/nodes.example.json) for all fields.
 
 ## Load-balanced migration (Phase 3.0)
 
@@ -453,10 +552,10 @@ A `PostToolUse` hook (`test_hook.sh`) auto-runs the suite after Edit/Write to sc
 
 ## Status / scope
 
-- Active use: WSL2 local + 2 remote SSH nodes, 24/7 background watcher, several thousand tasks/month.
-- Tested with: NVIDIA GPUs (3060/3080Ti/4060), Linux only, single-user only.
-- Not tested: Mac/Windows native, multi-user, K8s/SLURM/RayCluster integration.
-- Not a goal: enterprise scheduler features (queues, priorities by group, fairness, accounting). It's deliberately a single-user tool.
+- Active use: Linux / WSL2 + remote SSH GPU/CPU nodes + Slurm Lease HPC CPU nodes + Windows 10/11 x64 clients, 24/7 background watcher, several thousand tasks/month.
+- Tested with: NVIDIA GPUs (3060/3080Ti/4060/A100), Linux/WSL, native Windows 10/11 x64 portable bundle, and zero-sudo Slurm CPU lease pools (`sbatch` + shared NFS).
+- Not yet covered: macOS native, Slurm GPU leases (`--gres=gpu`), K8s/RayCluster integration.
+- Not a goal: enterprise multi-tenant cluster management (group fairness, billing). Each client owns its own queue and coordinates on shared hosts via claims or shared Slurm leases.
 
 ## License
 

@@ -1,0 +1,997 @@
+"""Pure-Python 3.6+ Slurm lease broker CLI executed on the login node via normal SSH."""
+
+from __future__ import annotations
+
+import hashlib
+
+
+LEASE_BROKER_SOURCE = r'''#!/usr/bin/env python3
+"""Scheduleurm Slurm lease broker running on the login node (zero sudo).
+
+Coordinates shared Slurm CPU leases across multiple local Scheduleurm clients
+sharing one cluster account via an NFS directory and flock.
+"""
+
+from __future__ import print_function
+
+import argparse
+import fcntl
+import glob
+import json
+import os
+import re
+import secrets
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+
+HEARTBEAT_STALE_S = 30.0
+RESERVATION_STALE_S = 90.0
+DEAD_LEASE_RETAIN_S = 1800.0
+DEFAULT_CHUNK_LADDER = (8, 16, 24)
+
+
+def _atomic_write_json(path, data):
+    parent = os.path.dirname(path)
+    if parent and not os.path.isdir(parent):
+        os.makedirs(parent, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".tmp_", dir=parent)
+    try:
+        os.fchmod(fd, 0o644)
+        with os.fdopen(fd, "w") as handle:
+            json.dump(data, handle, separators=(",", ":"))
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+        tmp = None
+    finally:
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
+def _read_json(path, default=None):
+    try:
+        with open(path, "r") as handle:
+            return json.load(handle)
+    except Exception:
+        return default
+
+
+def _nfs_refresh_dir(dirpath):
+    """Force Linux NFS client directory/negative-dentry revalidation."""
+    if not dirpath:
+        return set()
+    try:
+        return set(os.listdir(dirpath))
+    except OSError:
+        return set()
+
+
+def _slurm_bin(slurm_bin_dir, name):
+    if slurm_bin_dir:
+        candidate = os.path.join(slurm_bin_dir, name)
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    found = shutil.which(name)
+    if found:
+        return found
+    for candidate in sorted(glob.glob("/cm/shared/apps/slurm/*/bin/" + name), reverse=True):
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return name
+
+
+def _run_cmd(args, timeout=15):
+    proc = subprocess.run(
+        args,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=timeout,
+    )
+    return (
+        proc.returncode,
+        proc.stdout.decode("utf-8", "replace"),
+        proc.stderr.decode("utf-8", "replace"),
+    )
+
+
+def _query_slurm_nodes(slurm_bin_dir, wanted_nodes):
+    wanted = set(wanted_nodes)
+    rc, out, err = _run_cmd([_slurm_bin(slurm_bin_dir, "scontrol"), "-o", "show", "nodes"], timeout=15)
+    if rc != 0:
+        raise RuntimeError("scontrol show nodes failed (rc=%d): %s" % (rc, err.strip()[:200]))
+    nodes = {}
+    for line in out.splitlines():
+        if not line.strip():
+            continue
+        fields = {}
+        for token in line.split():
+            if "=" in token:
+                k, v = token.split("=", 1)
+                fields[k] = v
+        name = fields.get("NodeName")
+        if not name or (wanted and name not in wanted):
+            continue
+        def _int(key, default=0):
+            try:
+                return int(fields.get(key, default))
+            except (TypeError, ValueError):
+                return default
+        def _float(key, default=0.0):
+            try:
+                return float(fields.get(key, default))
+            except (TypeError, ValueError):
+                return default
+        total_cpus = _int("CPUTot", 0)
+        alloc_cpus = _int("CPUAlloc", 0)
+        state_raw = str(fields.get("State") or "UNKNOWN")
+        base_state = state_raw.split("+")[0].split("*")[0].upper()
+        up = base_state in ("IDLE", "MIXED", "ALLOCATED", "COMPLETING") and "DRAIN" not in state_raw.upper() and "DOWN" not in state_raw.upper()
+        nodes[name] = {
+            "name": name,
+            "state": state_raw,
+            "up": up,
+            "slurm_total_cpus": total_cpus,
+            "slurm_alloc_cpus": alloc_cpus,
+            "slurm_idle_cpus": max(0, total_cpus - alloc_cpus),
+            "loadavg": _float("CPULoad", 0.0),
+            "total_ram_mb": _int("RealMemory", 0),
+            "free_ram_mb": _int("FreeMem", 0),
+        }
+    return nodes
+
+
+def _query_user_jobs(slurm_bin_dir, user):
+    args = [
+        _slurm_bin(slurm_bin_dir, "squeue"),
+        "-h",
+        "-u",
+        user,
+        "-t",
+        "RUNNING,PENDING,CONFIGURING,COMPLETING,SUSPENDED",
+        "-o",
+        "%i|%T|%N|%C|%j|%q|%R",
+    ]
+    rc, out, err = _run_cmd(args, timeout=15)
+    if rc != 0:
+        raise RuntimeError("squeue failed (rc=%d): %s" % (rc, err.strip()[:200]))
+    jobs = {}
+    for line in out.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        parts = line.split("|", 6)
+        if len(parts) < 6:
+            continue
+        job_id = parts[0].strip()
+        try:
+            cpus = int(parts[3].strip() or 0)
+        except ValueError:
+            cpus = 0
+        jobs[job_id] = {
+            "job_id": job_id,
+            "state": parts[1].strip().upper(),
+            "node": parts[2].strip(),
+            "cpus": cpus,
+            "name": parts[4].strip(),
+            "qos": parts[5].strip(),
+            "reason": parts[6].strip() if len(parts) > 6 else "",
+        }
+    return jobs
+
+
+def _current_user():
+    user = os.environ.get("USER") or ""
+    if user:
+        return user
+    import pwd
+    return pwd.getpwuid(os.getuid()).pw_name
+
+
+def _read_exit_status(status_path, expected_token):
+    if not status_path or not expected_token:
+        return None
+    try:
+        with open(status_path, "r") as handle:
+            line = handle.readline().strip()
+    except OSError:
+        return None
+    parts = line.split("\t")
+    if len(parts) < 3:
+        return None
+    if parts[2].strip() != str(expected_token).strip():
+        return None
+    try:
+        return {
+            "exit_code": int(parts[0]),
+            "finished_at": float(parts[1]),
+            "token": parts[2].strip(),
+        }
+    except ValueError:
+        return None
+
+
+def _lease_active_slots(lease_dir, hb, now):
+    """Compute slots currently occupied in a lease across heartbeat + fresh reservations."""
+    active_by_key = {}
+    hb_tasks = (hb or {}).get("tasks") or {}
+    if isinstance(hb_tasks, dict):
+        for key, row in hb_tasks.items():
+            if isinstance(row, dict) and row.get("alive"):
+                active_by_key[str(key)] = max(1, int(row.get("reserved_slots") or 1))
+    reservations = _read_json(os.path.join(lease_dir, "tasks.json"), {})
+    if isinstance(reservations, dict):
+        hb_ts = float((hb or {}).get("ts") or 0.0)
+        for key, res in reservations.items():
+            if not isinstance(res, dict):
+                continue
+            key_s = str(key)
+            if key_s in active_by_key:
+                continue
+            # Keep newly submitted reservation until heartbeat has observed it
+            # (or reservation grace window expires).
+            reserved_at = float(res.get("reserved_at") or 0.0)
+            if key_s in hb_tasks:
+                # Heartbeat already knows this task and reports alive=False.
+                continue
+            if now - reserved_at <= RESERVATION_STALE_S and (hb_ts <= reserved_at + 10.0):
+                active_by_key[key_s] = max(1, int(res.get("reserved_slots") or 1))
+    return sum(active_by_key.values()), active_by_key
+
+
+def _scan_leases(lease_root, user_jobs, now, prune_dead=False):
+    leases_base = os.path.join(lease_root, "leases")
+    if not os.path.isdir(leases_base):
+        return []
+    found = []
+    for name in sorted(os.listdir(leases_base)):
+        if name.startswith("."):
+            continue
+        ldir = os.path.join(leases_base, name)
+        if not os.path.isdir(ldir):
+            continue
+        _nfs_refresh_dir(ldir)
+        meta = _read_json(os.path.join(ldir, "meta.json"))
+        if not isinstance(meta, dict):
+            continue
+        job_id = str(meta.get("slurm_job_id") or "")
+        job_info = user_jobs.get(job_id)
+        exiting = os.path.exists(os.path.join(ldir, "exiting.json"))
+        ready = _read_json(os.path.join(ldir, "ready.json"))
+        hb = _read_json(os.path.join(ldir, "heartbeat.json"))
+        hb_ts = float((hb or {}).get("ts") or 0.0)
+        hb_age = (now - hb_ts) if hb_ts > 0 else None
+        slurm_state = (job_info or {}).get("state") or "GONE"
+        healthy = (
+            job_info is not None
+            and slurm_state == "RUNNING"
+            and not exiting
+            and ready is not None
+            and hb_age is not None
+            and hb_age <= HEARTBEAT_STALE_S
+        )
+        starting = (
+            job_info is not None
+            and slurm_state in ("PENDING", "CONFIGURING", "RUNNING")
+            and not exiting
+            and not healthy
+            and (now - float(meta.get("created_at") or 0.0)) <= 30.0
+        )
+        slots_total = max(1, int(meta.get("slots_total") or 1))
+        if healthy or starting:
+            used_slots, active_keys = _lease_active_slots(ldir, hb, now)
+            free_slots = max(0, slots_total - used_slots)
+        else:
+            used_slots, active_keys, free_slots = 0, {}, 0
+        entry = {
+            "lease_id": str(meta.get("lease_id") or name),
+            "lease_dir": ldir,
+            "node": str(meta.get("node") or ""),
+            "slurm_job_id": job_id,
+            "slurm_state": slurm_state,
+            "slurm_cpus": int(meta.get("slurm_cpus") or 0),
+            "slots_total": slots_total,
+            "slots_used": used_slots,
+            "slots_free": free_slots,
+            "qos": str(meta.get("qos") or ""),
+            "exiting": exiting,
+            "healthy": healthy,
+            "starting": starting,
+            "heartbeat_age_s": round(hb_age, 2) if hb_age is not None else None,
+            "heartbeat": hb,
+            "active_keys": active_keys,
+            "created_at": float(meta.get("created_at") or 0.0),
+        }
+        if prune_dead and job_info is None:
+            age = now - max(entry["created_at"], hb_ts)
+            if age > DEAD_LEASE_RETAIN_S:
+                try:
+                    shutil.rmtree(ldir, ignore_errors=True)
+                except Exception:
+                    pass
+                continue
+        found.append(entry)
+    return found
+
+
+def _send_agent_request(lease_dir, payload, timeout_s=15.0):
+    req_id = "%s_%s" % (int(time.time() * 1000), secrets.token_hex(6))
+    payload = dict(payload)
+    payload["req_id"] = req_id
+    resp_dir = os.path.join(lease_dir, "responses")
+    req_path = os.path.join(lease_dir, "requests", req_id + ".json")
+    resp_name = req_id + ".json"
+    resp_path = os.path.join(resp_dir, resp_name)
+    _atomic_write_json(req_path, payload)
+    deadline = time.monotonic() + max(1.0, float(timeout_s))
+    while time.monotonic() < deadline:
+        names = _nfs_refresh_dir(resp_dir)
+        if resp_name in names:
+            resp = _read_json(resp_path)
+            if isinstance(resp, dict):
+                try:
+                    os.unlink(resp_path)
+                except OSError:
+                    pass
+                return resp
+        if "exiting.json" in _nfs_refresh_dir(lease_dir):
+            return {"ok": False, "error": "lease_exiting"}
+        time.sleep(0.15)
+    try:
+        os.unlink(req_path)
+    except OSError:
+        pass
+    return {"ok": False, "error": "lease agent request timed out after %.1fs" % timeout_s}
+
+
+def _choose_lease_cpus(
+    *,
+    need_slurm_cpus,
+    slurm_idle_cpus,
+    qos_remaining_cpus,
+    existing_node_lease_count,
+    chunk_cpus,
+    max_lease_cpus,
+):
+    ceiling = slurm_idle_cpus
+    if qos_remaining_cpus is not None:
+        ceiling = min(ceiling, qos_remaining_cpus)
+    if max_lease_cpus > 0:
+        ceiling = min(ceiling, max_lease_cpus)
+    if ceiling < need_slurm_cpus:
+        return 0
+    if existing_node_lease_count < len(DEFAULT_CHUNK_LADDER):
+        ladder_target = max(chunk_cpus, DEFAULT_CHUNK_LADDER[existing_node_lease_count])
+    else:
+        ladder_target = max(chunk_cpus, DEFAULT_CHUNK_LADDER[-1])
+    target = max(need_slurm_cpus, ladder_target)
+    return min(ceiling, target)
+
+
+def _submit_lease_job(
+    *,
+    lease_root,
+    slurm_bin_dir,
+    node,
+    partition,
+    qos,
+    alloc_cpus,
+    slots_total,
+    idle_timeout_s,
+    walltime,
+    agent_python,
+):
+    lease_id = "%s_%s_%s" % (node, int(time.time()), secrets.token_hex(4))
+    lease_dir = os.path.join(lease_root, "leases", lease_id)
+    os.makedirs(os.path.join(lease_dir, "requests"), exist_ok=True)
+    os.makedirs(os.path.join(lease_dir, "responses"), exist_ok=True)
+    agent_path = os.path.join(lease_root, "lease_agent.py")
+    broker_lock = os.path.join(lease_root, ".broker.lock")
+    slurm_log = os.path.join(lease_dir, "slurm.log")
+
+    py_selector = (
+        "PY=$(command -v python3 || command -v %s || command -v python); "
+        "exec \"$PY\" %s --lease-dir %s --broker-lock %s --idle-timeout-s %s"
+    ) % (
+        shlex.quote(agent_python or "python3"),
+        shlex.quote(agent_path),
+        shlex.quote(lease_dir),
+        shlex.quote(broker_lock),
+        shlex.quote(str(int(idle_timeout_s))),
+    )
+    cmd = [
+        _slurm_bin(slurm_bin_dir, "sbatch"),
+        "--parsable",
+        "--partition=%s" % partition,
+        "--nodelist=%s" % node,
+        "--nodes=1",
+        "--ntasks=1",
+        "--cpus-per-task=%d" % int(alloc_cpus),
+        "--job-name=sched-lease-%s" % node,
+        "--output=%s" % slurm_log,
+        "--error=%s" % slurm_log,
+    ]
+    if qos:
+        cmd.append("--qos=%s" % qos)
+    if walltime:
+        cmd.append("--time=%s" % walltime)
+    cmd.extend(["--wrap", py_selector])
+
+    rc, out, err = _run_cmd(cmd, timeout=15)
+    if rc != 0:
+        shutil.rmtree(lease_dir, ignore_errors=True)
+        return None, "sbatch failed (rc=%d): %s" % (rc, (err.strip() or out.strip())[:240])
+    job_id = out.strip().split(";")[0].strip()
+    if not job_id.isdigit():
+        shutil.rmtree(lease_dir, ignore_errors=True)
+        return None, "unexpected sbatch output: %s" % out.strip()[:160]
+
+    meta = {
+        "lease_id": lease_id,
+        "node": node,
+        "slurm_job_id": job_id,
+        "partition": partition,
+        "qos": qos,
+        "slurm_cpus": int(alloc_cpus),
+        "slots_total": int(slots_total),
+        "idle_timeout_s": float(idle_timeout_s),
+        "created_at": time.time(),
+    }
+    _atomic_write_json(os.path.join(lease_dir, "meta.json"), meta)
+    return meta, ""
+
+
+def _wait_for_lease_ready(lease_dir, job_id, slurm_bin_dir, user, timeout_s=20.0):
+    deadline = time.monotonic() + max(3.0, float(timeout_s))
+    last_check = 0.0
+    last_reason = ""
+    while time.monotonic() < deadline:
+        names = _nfs_refresh_dir(lease_dir)
+        if "ready.json" in names and "heartbeat.json" in names:
+            return True, ""
+        now_m = time.monotonic()
+        if now_m - last_check >= 2.0:
+            last_check = now_m
+            try:
+                jobs = _query_user_jobs(slurm_bin_dir, user)
+                jinfo = jobs.get(str(job_id))
+                if jinfo is None:
+                    if "ready.json" in _nfs_refresh_dir(lease_dir):
+                        return True, ""
+                    return False, "slurm lease job %s exited before ready" % job_id
+                last_reason = "%s(%s)" % (jinfo.get("state"), jinfo.get("reason"))
+            except Exception:
+                pass
+        time.sleep(0.25)
+    # Timed out waiting for Slurm to start the lease -> cancel so we do not leak PENDING jobs.
+    try:
+        _run_cmd([_slurm_bin(slurm_bin_dir, "scancel"), str(job_id)], timeout=10)
+    except Exception:
+        pass
+    return False, "slurm lease job %s did not start within %.0fs (%s)" % (job_id, timeout_s, last_reason or "pending")
+
+
+def cmd_probe(args):
+    now = time.time()
+    user = _current_user()
+    slurm_nodes = _query_slurm_nodes(args.slurm_bin_dir, args.nodes)
+    user_jobs = _query_user_jobs(args.slurm_bin_dir, user)
+    leases = _scan_leases(args.lease_root, user_jobs, now, prune_dead=True)
+
+    qos = args.qos or ""
+    qos_cpus_used = sum(
+        j["cpus"] for j in user_jobs.values()
+        if not qos or j.get("qos") == qos
+    )
+    max_total_cpus = int(args.max_total_cpus or 0)
+    qos_remaining_cpus = max(0, max_total_cpus - qos_cpus_used) if max_total_cpus > 0 else None
+    max_jobs = max(1, int(args.max_jobs or 8))
+    jobs_remaining = max(0, max_jobs - len(user_jobs))
+    cpus_per_slot = max(1, int(args.cpus_per_slot or 1))
+
+    leases_by_node = {}
+    for l in leases:
+        if l["healthy"]:
+            leases_by_node.setdefault(l["node"], []).append(l)
+
+    out_nodes = {}
+    for name in args.nodes:
+        snode = slurm_nodes.get(name)
+        if not snode:
+            out_nodes[name] = {
+                "name": name,
+                "alive": False,
+                "error": "node %s missing from scontrol show nodes" % name,
+            }
+            continue
+        if not snode["up"]:
+            out_nodes[name] = {
+                "name": name,
+                "alive": False,
+                "error": "slurm node state=%s" % snode["state"],
+            }
+            continue
+        node_leases = leases_by_node.get(name, [])
+        lease_slots_total = sum(l["slots_total"] for l in node_leases)
+        lease_slots_used = sum(l["slots_used"] for l in node_leases)
+        lease_slots_free = sum(l["slots_free"] for l in node_leases)
+        expand_cpus = snode["slurm_idle_cpus"]
+        if qos_remaining_cpus is not None:
+            expand_cpus = min(expand_cpus, qos_remaining_cpus)
+        expandable_slots = (expand_cpus // cpus_per_slot) if jobs_remaining > 0 else 0
+        free_slots = lease_slots_free + expandable_slots
+
+        # Prefer freshest live lease heartbeat for host RAM/load/threads when available.
+        freshest_host = None
+        freshest_ts = 0.0
+        for l in node_leases:
+            hb = l.get("heartbeat") or {}
+            ts = float(hb.get("ts") or 0.0)
+            if ts > freshest_ts and isinstance(hb.get("host"), dict):
+                freshest_ts = ts
+                freshest_host = hb["host"]
+
+        free_ram = snode["free_ram_mb"]
+        total_ram = snode["total_ram_mb"]
+        loadavg = snode["loadavg"]
+        cores = snode["slurm_total_cpus"]
+        user_threads = None
+        user_thread_limit = None
+        if freshest_host:
+            if int(freshest_host.get("free_ram_mb") or 0) > 0:
+                free_ram = int(freshest_host["free_ram_mb"])
+            if int(freshest_host.get("total_ram_mb") or 0) > 0:
+                total_ram = int(freshest_host["total_ram_mb"])
+            loadavg = float(freshest_host.get("loadavg") or loadavg)
+            if int(freshest_host.get("cores") or 0) > 0:
+                cores = int(freshest_host["cores"])
+            user_threads = freshest_host.get("user_threads")
+            user_thread_limit = freshest_host.get("user_thread_limit")
+
+        out_nodes[name] = {
+            "name": name,
+            "alive": True,
+            "slurm_state": snode["state"],
+            "slurm_total_cpus": snode["slurm_total_cpus"],
+            "slurm_alloc_cpus": snode["slurm_alloc_cpus"],
+            "slurm_idle_cpus": snode["slurm_idle_cpus"],
+            "free_slots": free_slots,
+            "lease_count": len(node_leases),
+            "lease_slots_total": lease_slots_total,
+            "lease_slots_used": lease_slots_used,
+            "lease_slots_free": lease_slots_free,
+            "lease_job_ids": [l["slurm_job_id"] for l in node_leases],
+            "expandable_slots": expandable_slots,
+            "free_ram_mb": free_ram,
+            "total_ram_mb": total_ram,
+            "loadavg": loadavg,
+            "cores": cores,
+            "user_threads": user_threads,
+            "user_thread_limit": user_thread_limit,
+        }
+
+    result = {
+        "ok": True,
+        "ts": now,
+        "user": user,
+        "qos": qos,
+        "qos_cpus_used": qos_cpus_used,
+        "qos_max_total_cpus": max_total_cpus,
+        "qos_remaining_cpus": qos_remaining_cpus,
+        "user_slurm_jobs": len(user_jobs),
+        "max_slurm_jobs": max_jobs,
+        "jobs_remaining": jobs_remaining,
+        "nodes": out_nodes,
+    }
+    print(json.dumps(result, separators=(",", ":")))
+
+
+def cmd_launch(args):
+    req = json.loads(sys.stdin.read())
+    node = str(req["node"])
+    task_key = str(req["task_key"])
+    task_slots = max(1, int(req.get("reserved_slots") or 1))
+    cpus_per_slot = max(1, int(req.get("cpus_per_slot") or 1))
+    need_slurm_cpus = task_slots * cpus_per_slot
+    qos = str(req.get("qos") or "")
+    partition = str(req.get("partition") or "cpu")
+    max_total_cpus = int(req.get("max_total_cpus") or 0)
+    max_jobs = max(1, int(req.get("max_jobs") or 8))
+    chunk_cpus = max(1, int(req.get("chunk_cpus") or 8))
+    max_lease_cpus = int(req.get("max_lease_cpus") or 48)
+    idle_timeout_s = float(req.get("idle_timeout_s") or 180.0)
+    walltime = str(req.get("walltime") or "")
+    lease_start_timeout_s = float(req.get("lease_start_timeout_s") or 20.0)
+    agent_python = str(req.get("agent_python") or "")
+    user = _current_user()
+
+    os.makedirs(args.lease_root, exist_ok=True)
+    broker_lock = os.path.join(args.lease_root, ".broker.lock")
+
+    chosen = None
+    wait_lease = None
+    new_meta = None
+
+    with open(broker_lock, "a+") as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        try:
+            now = time.time()
+            user_jobs = _query_user_jobs(args.slurm_bin_dir, user)
+            leases = _scan_leases(args.lease_root, user_jobs, now, prune_dead=False)
+
+            # Idempotency: if this task_key is already running in a healthy lease, reuse it.
+            for l in leases:
+                if l["node"] == node and l["healthy"] and task_key in l["active_keys"]:
+                    chosen = l
+                    break
+
+            if chosen is None:
+                candidates = [
+                    l for l in leases
+                    if l["node"] == node and l["healthy"] and l["slots_free"] >= task_slots
+                ]
+                if candidates:
+                    # Best-fit packing: pick the lease with smallest sufficient free slots.
+                    candidates.sort(key=lambda l: (l["slots_free"], -l["slots_used"], l["created_at"]))
+                    chosen = candidates[0]
+                    tpath = os.path.join(chosen["lease_dir"], "tasks.json")
+                    reservations = _read_json(tpath, {})
+                    if not isinstance(reservations, dict):
+                        reservations = {}
+                    reservations[task_key] = {
+                        "task_id": str(req.get("task_id") or ""),
+                        "client_id": str(req.get("client_id") or ""),
+                        "reserved_slots": task_slots,
+                        "reserved_at": now,
+                    }
+                    _atomic_write_json(tpath, reservations)
+
+            if chosen is None:
+                starting_candidates = [
+                    l for l in leases
+                    if l["node"] == node and l.get("starting") and l["slots_free"] >= task_slots
+                ]
+                if starting_candidates:
+                    starting_candidates.sort(key=lambda l: (l["slots_free"], l["created_at"]))
+                    wait_lease = starting_candidates[0]
+                    tpath = os.path.join(wait_lease["lease_dir"], "tasks.json")
+                    reservations = _read_json(tpath, {})
+                    if not isinstance(reservations, dict):
+                        reservations = {}
+                    reservations[task_key] = {
+                        "task_id": str(req.get("task_id") or ""),
+                        "client_id": str(req.get("client_id") or ""),
+                        "reserved_slots": task_slots,
+                        "reserved_at": now,
+                    }
+                    _atomic_write_json(tpath, reservations)
+
+            if chosen is None and wait_lease is None:
+                if len(user_jobs) >= max_jobs:
+                    print(json.dumps({
+                        "ok": False,
+                        "error": "slurm_lease_job_limit: active jobs=%d >= max_jobs=%d" % (len(user_jobs), max_jobs),
+                    }))
+                    return
+                qos_cpus_used = sum(
+                    j["cpus"] for j in user_jobs.values()
+                    if not qos or j.get("qos") == qos
+                )
+                qos_remaining_cpus = max(0, max_total_cpus - qos_cpus_used) if max_total_cpus > 0 else None
+                slurm_nodes = _query_slurm_nodes(args.slurm_bin_dir, [node])
+                snode = slurm_nodes.get(node)
+                if not snode or not snode["up"]:
+                    print(json.dumps({
+                        "ok": False,
+                        "error": "slurm node %s unavailable (state=%s)" % (node, (snode or {}).get("state", "missing")),
+                    }))
+                    return
+                existing_node_leases = [l for l in leases if l["node"] == node and l["slurm_state"] in ("RUNNING", "PENDING", "CONFIGURING")]
+                alloc_cpus = _choose_lease_cpus(
+                    need_slurm_cpus=need_slurm_cpus,
+                    slurm_idle_cpus=snode["slurm_idle_cpus"],
+                    qos_remaining_cpus=qos_remaining_cpus,
+                    existing_node_lease_count=len(existing_node_leases),
+                    chunk_cpus=chunk_cpus,
+                    max_lease_cpus=max_lease_cpus,
+                )
+                if alloc_cpus < need_slurm_cpus:
+                    print(json.dumps({
+                        "ok": False,
+                        "error": (
+                            "slurm_lease_capacity: need %d Slurm CPUs on %s "
+                            "(node_idle=%d, qos_remaining=%s)"
+                        ) % (need_slurm_cpus, node, snode["slurm_idle_cpus"], qos_remaining_cpus),
+                    }))
+                    return
+                slots_total = max(1, alloc_cpus // cpus_per_slot)
+                new_meta, submit_err = _submit_lease_job(
+                    lease_root=args.lease_root,
+                    slurm_bin_dir=args.slurm_bin_dir,
+                    node=node,
+                    partition=partition,
+                    qos=qos,
+                    alloc_cpus=alloc_cpus,
+                    slots_total=slots_total,
+                    idle_timeout_s=idle_timeout_s,
+                    walltime=walltime,
+                    agent_python=agent_python,
+                )
+                if not new_meta:
+                    print(json.dumps({"ok": False, "error": submit_err}))
+                    return
+                # Reserve the task immediately in the new lease so concurrent launchers know.
+                tpath = os.path.join(args.lease_root, "leases", new_meta["lease_id"], "tasks.json")
+                _atomic_write_json(tpath, {
+                    task_key: {
+                        "task_id": str(req.get("task_id") or ""),
+                        "client_id": str(req.get("client_id") or ""),
+                        "reserved_slots": task_slots,
+                        "reserved_at": time.time(),
+                    }
+                })
+        finally:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+    if new_meta is not None:
+        lease_dir = os.path.join(args.lease_root, "leases", new_meta["lease_id"])
+        ok_ready, ready_err = _wait_for_lease_ready(
+            lease_dir, new_meta["slurm_job_id"], args.slurm_bin_dir, user, timeout_s=lease_start_timeout_s
+        )
+        if not ok_ready:
+            print(json.dumps({"ok": False, "error": ready_err}))
+            return
+        lease_id = new_meta["lease_id"]
+        slurm_job_id = new_meta["slurm_job_id"]
+    elif wait_lease is not None:
+        lease_dir = wait_lease["lease_dir"]
+        ok_ready, ready_err = _wait_for_lease_ready(
+            lease_dir, wait_lease["slurm_job_id"], args.slurm_bin_dir, user, timeout_s=lease_start_timeout_s
+        )
+        if not ok_ready:
+            print(json.dumps({"ok": False, "error": ready_err}))
+            return
+        lease_id = wait_lease["lease_id"]
+        slurm_job_id = wait_lease["slurm_job_id"]
+    else:
+        lease_dir = chosen["lease_dir"]
+        lease_id = chosen["lease_id"]
+        slurm_job_id = chosen["slurm_job_id"]
+
+    agent_resp = _send_agent_request(
+        lease_dir,
+        {
+            "op": "launch",
+            "task_key": task_key,
+            "task_id": req.get("task_id"),
+            "client_id": req.get("client_id"),
+            "cwd": req.get("cwd"),
+            "wrapped_cmd": req.get("wrapped_cmd"),
+            "log_path": req.get("log_path"),
+            "exit_status_path": req.get("exit_status_path"),
+            "exit_status_token": req.get("exit_status_token"),
+            "env": req.get("env") or {},
+            "reserved_slots": task_slots,
+        },
+        timeout_s=15.0,
+    )
+    if not agent_resp.get("ok"):
+        # Clean up our failed reservation.
+        with open(broker_lock, "a+") as lock_fh:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+            try:
+                tpath = os.path.join(lease_dir, "tasks.json")
+                reservations = _read_json(tpath, {})
+                if isinstance(reservations, dict) and task_key in reservations:
+                    reservations.pop(task_key, None)
+                    _atomic_write_json(tpath, reservations)
+            finally:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+        print(json.dumps({"ok": False, "error": agent_resp.get("error") or "lease launch failed"}))
+        return
+
+    agent_resp["lease_id"] = lease_id
+    agent_resp["slurm_job_id"] = slurm_job_id
+    print(json.dumps(agent_resp, separators=(",", ":")))
+
+
+def cmd_task_probe(args):
+    payload = json.loads(sys.stdin.read())
+    specs = payload.get("tasks") or []
+    now = time.time()
+    user = _current_user()
+    user_jobs = _query_user_jobs(args.slurm_bin_dir, user)
+    leases = {l["lease_id"]: l for l in _scan_leases(args.lease_root, user_jobs, now, prune_dead=False)}
+
+    # Refresh any slightly stale RUNNING lease on demand once per probe batch.
+    refreshed = set()
+    for spec in specs:
+        lid = str(spec.get("lease_id") or "")
+        lease = leases.get(lid)
+        if not lease or lid in refreshed:
+            continue
+        if lease["slurm_state"] == "RUNNING" and not lease["exiting"]:
+            if lease["heartbeat_age_s"] is None or lease["heartbeat_age_s"] > 12.0:
+                refreshed.add(lid)
+                resp = _send_agent_request(lease["lease_dir"], {"op": "probe"}, timeout_s=3.0)
+                if resp.get("ok") and isinstance(resp.get("heartbeat"), dict):
+                    lease["heartbeat"] = resp["heartbeat"]
+                    lease["heartbeat_age_s"] = 0.0
+                    lease["healthy"] = True
+
+    _nfs_refresh_dir(os.path.join(args.lease_root, "status"))
+    results = {}
+    for spec in specs:
+        tid = str(spec.get("task_id") or "")
+        tkey = str(spec.get("task_key") or "")
+        lid = str(spec.get("lease_id") or "")
+        job_id = str(spec.get("lease_slurm_job_id") or "")
+        exit_status = _read_exit_status(spec.get("exit_status_path"), spec.get("exit_status_token"))
+        lease = leases.get(lid)
+
+        if lease and lease["healthy"]:
+            hb_tasks = (lease.get("heartbeat") or {}).get("tasks") or {}
+            row = hb_tasks.get(tkey)
+            if isinstance(row, dict):
+                row_exit = row.get("exit_status") or exit_status
+                if row.get("alive"):
+                    results[tid] = {
+                        "state": "alive",
+                        "alive_pids": row.get("alive_pids") or ([row["pid"]] if row.get("pid") else []),
+                        "vram_mb": 0,
+                        "ram_mb": int(row.get("ram_mb") or 0),
+                        "pcpu": float(row.get("pcpu") or 0.0),
+                        "exit_status": row_exit,
+                    }
+                else:
+                    results[tid] = {
+                        "state": "dead",
+                        "alive_pids": [],
+                        "vram_mb": 0,
+                        "ram_mb": 0,
+                        "pcpu": 0.0,
+                        "exit_status": row_exit,
+                        "pid_identity_mismatch": bool(row.get("identity_mismatch")),
+                    }
+                continue
+            # Lease is healthy and fresh, yet task_key isn't in agent_tasks.
+            if exit_status is not None:
+                results[tid] = {
+                    "state": "dead",
+                    "alive_pids": [],
+                    "vram_mb": 0,
+                    "ram_mb": 0,
+                    "pcpu": 0.0,
+                    "exit_status": exit_status,
+                }
+            else:
+                results[tid] = {
+                    "state": "dead",
+                    "alive_pids": [],
+                    "vram_mb": 0,
+                    "ram_mb": 0,
+                    "pcpu": 0.0,
+                    "error": "task_key not present in healthy lease %s" % lid,
+                }
+            continue
+
+        # Lease is not running/healthy. Check if Slurm job itself is gone.
+        slurm_alive = bool(job_id and job_id in user_jobs)
+        if not slurm_alive:
+            results[tid] = {
+                "state": "dead",
+                "alive_pids": [],
+                "vram_mb": 0,
+                "ram_mb": 0,
+                "pcpu": 0.0,
+                "exit_status": exit_status,
+                "error": None if exit_status else ("slurm lease job %s is no longer active" % (job_id or lid)),
+            }
+        else:
+            results[tid] = {
+                "state": "unknown",
+                "alive_pids": [],
+                "vram_mb": 0,
+                "ram_mb": 0,
+                "pcpu": 0.0,
+                "exit_status": exit_status,
+                "error": "slurm lease %s heartbeat stale (state=%s)" % (lid, (lease or {}).get("slurm_state", "?")),
+            }
+
+    print(json.dumps({"ok": True, "results": results}, separators=(",", ":")))
+
+
+def cmd_kill(args):
+    payload = json.loads(sys.stdin.read())
+    specs = payload.get("tasks") or []
+    now = time.time()
+    user = _current_user()
+    user_jobs = _query_user_jobs(args.slurm_bin_dir, user)
+    leases = {l["lease_id"]: l for l in _scan_leases(args.lease_root, user_jobs, now, prune_dead=False)}
+    broker_lock = os.path.join(args.lease_root, ".broker.lock")
+
+    results = {}
+    for spec in specs:
+        tid = str(spec.get("task_id") or "")
+        tkey = str(spec.get("task_key") or "")
+        lid = str(spec.get("lease_id") or "")
+        job_id = str(spec.get("lease_slurm_job_id") or "")
+        lease = leases.get(lid)
+        if not job_id or job_id not in user_jobs:
+            results[tid] = {"ok": True, "message": "slurm lease job already ended"}
+            continue
+        if not lease or not os.path.isdir(lease["lease_dir"]):
+            results[tid] = {"ok": False, "error": "lease directory missing for active job %s" % job_id}
+            continue
+        resp = _send_agent_request(
+            lease["lease_dir"],
+            {
+                "op": "kill",
+                "task_key": tkey,
+                "pgids": spec.get("pgids") or [],
+                "pids": spec.get("pids") or [],
+            },
+            timeout_s=float(spec.get("timeout") or 15.0),
+        )
+        if resp.get("ok"):
+            with open(broker_lock, "a+") as lock_fh:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+                try:
+                    tpath = os.path.join(lease["lease_dir"], "tasks.json")
+                    reservations = _read_json(tpath, {})
+                    if isinstance(reservations, dict) and tkey in reservations:
+                        reservations.pop(tkey, None)
+                        _atomic_write_json(tpath, reservations)
+                finally:
+                    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+            results[tid] = {"ok": True, "message": resp.get("message") or "killed"}
+        else:
+            results[tid] = {"ok": False, "error": resp.get("error") or "lease kill failed"}
+
+    print(json.dumps({"ok": True, "results": results}, separators=(",", ":")))
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Scheduleurm Slurm lease broker")
+    parser.add_argument("--lease-root", required=True)
+    parser.add_argument("--slurm-bin-dir", default="")
+    sub = parser.add_subparsers(dest="op")
+    sub.required = True
+
+    p_probe = sub.add_parser("probe")
+    p_probe.add_argument("--nodes", nargs="+", required=True)
+    p_probe.add_argument("--qos", default="")
+    p_probe.add_argument("--partition", default="cpu")
+    p_probe.add_argument("--cpus-per-slot", type=int, default=1)
+    p_probe.add_argument("--max-total-cpus", type=int, default=48)
+    p_probe.add_argument("--max-jobs", type=int, default=8)
+
+    sub.add_parser("launch")
+    sub.add_parser("task-probe")
+    sub.add_parser("kill")
+
+    args = parser.parse_args()
+    if args.op == "probe":
+        cmd_probe(args)
+    elif args.op == "launch":
+        cmd_launch(args)
+    elif args.op == "task-probe":
+        cmd_task_probe(args)
+    elif args.op == "kill":
+        cmd_kill(args)
+
+
+if __name__ == "__main__":
+    main()
+'''
+
+LEASE_BROKER_SHA256 = hashlib.sha256(LEASE_BROKER_SOURCE.encode("utf-8")).hexdigest()

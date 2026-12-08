@@ -123,7 +123,6 @@ def test_watch_iteration_deps_are_built_from_scheduler_namespace(sch, tmp_path, 
 
     deps = build_watch_iteration_deps(vars(sch))
     assert deps.watch_respects_dispatch_intent == sch.WATCH_RESPECTS_DISPATCH_INTENT
-    assert deps.auto_adopt_interval_s == sch.AUTO_ADOPT_INTERVAL_S
     assert deps.defer_launch_outside_lock == sch.DEFER_LAUNCH_OUTSIDE_LOCK
     assert deps.archive_age_days == sch.ARCHIVE_AGE_DAYS
     assert deps.resource_log_interval_s == sch.RESOURCE_LOG_INTERVAL_S
@@ -131,7 +130,8 @@ def test_watch_iteration_deps_are_built_from_scheduler_namespace(sch, tmp_path, 
     assert deps.load_state is sch.load_state
     assert deps.save_state is sch.save_state
     assert deps.notify is sch.notify
-    assert deps.probe_all is sch.probe_all
+    assert deps.start_watch_capacity_probes is sch._start_watch_capacity_probes
+    assert deps.watch_capacity_samples is sch._watch_capacity_samples
     assert deps.eta_refresh_due is sch._eta_refresh_due
     assert deps.start_eta_refresh_background is sch._start_eta_refresh_background
     assert deps.record_eta_analysis_tasks is sch._record_eta_analysis_tasks
@@ -147,14 +147,9 @@ def test_watch_iteration_deps_are_built_from_scheduler_namespace(sch, tmp_path, 
     assert deps.dispatch_cycle_log_payload is sch._dispatch_cycle_log_payload
     assert deps.sync_completed_results_outside_lock is sch._request_result_sync_background
     assert deps.tend_claims_for_watch is sch._tend_claims_for_watch
-    assert deps.get_last_auto_adopt_at is sch._get_last_auto_adopt_at
-    assert deps.set_last_auto_adopt_at is sch._set_last_auto_adopt_at
+    assert deps.poll_watch_auto_adopt is sch._poll_watch_auto_adopt
     assert deps.now is sch.time.time
     assert deps.getpid is sch.os.getpid
-    assert (
-        deps.watch_pre_dispatch_probe_max_age_s
-        == sch.WATCH_PRE_DISPATCH_PROBE_MAX_AGE_S
-    )
     assert deps.watcher_state_exists() is False
     deps.write_watcher_state_text("{}")
     assert deps.watcher_state_exists() is True

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import sys
+from threading import Lock, Thread
+from time import monotonic
 from typing import Any, Mapping
 
 
@@ -9,6 +11,12 @@ def _ns(namespace: Mapping[str, Any], name: str) -> Any:
 
 
 def build_watch_loop_runtime_exports(namespace: dict[str, Any]) -> dict[str, Any]:
+    adopt_lock = Lock()
+    adopt_worker = None
+    adopt_result = None
+    adopt_started_at = float("-inf")
+    staging_lock = Lock()
+    staging_worker = None
     exports: dict[str, Any] = {
         "WATCHER_STATE": _ns(namespace, "STATE_DIR") / ".watcher_state.json",
     }
@@ -99,11 +107,39 @@ def build_watch_loop_runtime_exports(namespace: dict[str, Any]) -> dict[str, Any
             deps=_ns(namespace, "_watch_iteration_deps")(),
         )
 
-    def _get_last_auto_adopt_at() -> float:
-        return float(namespace.get("_LAST_AUTO_ADOPT_AT") or 0.0)
+    def _poll_watch_auto_adopt(nodes):
+        nonlocal adopt_worker, adopt_result, adopt_started_at
+        names = {n["name"] for n in nodes if n.get("alive") and n.get("name")}
 
-    def _set_last_auto_adopt_at(value: float) -> None:
-        namespace["_LAST_AUTO_ADOPT_AT"] = value
+        def collect(started):
+            nonlocal adopt_result
+            try:
+                data = _ns(namespace, "_collect_external_task_probe_data")(eligible_node_names=names)
+                with adopt_lock:
+                    adopt_result = (started, data)
+            except Exception as exc:
+                _ns(namespace, "notify")(
+                    "auto_adopt_probe_error_outer", {"error": str(exc)[:200]}, feishu_enabled=False,
+                )
+
+        with adopt_lock:
+            now = monotonic()
+            ready, adopt_result = adopt_result, None
+            if (names and now - adopt_started_at >= _ns(namespace, "AUTO_ADOPT_INTERVAL_S")
+                    and (adopt_worker is None or not adopt_worker.is_alive())):
+                adopt_started_at = now
+                adopt_worker = Thread(target=collect, args=(now,), name="scheduleurm-auto-adopt", daemon=True)
+                adopt_worker.start()
+        return ready[1] if ready and now - ready[0] <= 120 else None
+
+    def _request_watch_staging(work):
+        nonlocal staging_worker
+        with staging_lock:
+            if staging_worker is not None and staging_worker.is_alive():
+                return False
+            staging_worker = Thread(target=work, name="scheduleurm-watch-staging", daemon=True)
+            staging_worker.start()
+            return True
 
     def _watch_iteration_deps():
         return _ns(namespace, "_build_watch_iteration_deps")(namespace)
@@ -119,8 +155,8 @@ def build_watch_loop_runtime_exports(namespace: dict[str, Any]) -> dict[str, Any
         "_watch_command_deps": _watch_command_deps,
         "_cmd_watch_locked": _cmd_watch_locked,
         "_watch_iteration": _watch_iteration,
-        "_get_last_auto_adopt_at": _get_last_auto_adopt_at,
-        "_set_last_auto_adopt_at": _set_last_auto_adopt_at,
+        "_poll_watch_auto_adopt": _poll_watch_auto_adopt,
+        "_request_watch_staging": _request_watch_staging,
         "_watch_iteration_deps": _watch_iteration_deps,
     })
     return exports

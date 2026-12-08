@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
-import fcntl
+try:
+    from scheduler_file_lock import LOCK_EX, LOCK_UN, flock
+except ModuleNotFoundError:
+    from ..scheduler_file_lock import LOCK_EX, LOCK_UN, flock
 import json
 import math
 import re
@@ -249,11 +252,11 @@ def _terminal_record(
 
 def _append_summary(summary_path: Path, record: dict) -> None:
     with summary_path.open("a+", encoding="utf-8") as handle:
-        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        flock(handle.fileno(), LOCK_EX)
         try:
             _append_record(handle, record)
         finally:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            flock(handle.fileno(), LOCK_UN)
 
 
 def _record_task(
@@ -279,7 +282,7 @@ def _record_task(
     terminal_written = 0
     terminal_record = None
     with path.open("a+", encoding="utf-8") as handle:
-        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        flock(handle.fileno(), LOCK_EX)
         try:
             records = _read_records(handle, attempt_id)
             if any(row.get("event") == "terminal" for row in records):
@@ -342,7 +345,7 @@ def _record_task(
                 written += 1
                 terminal_written = 1
         finally:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            flock(handle.fileno(), LOCK_UN)
 
     if terminal_record is not None:
         _append_summary(log_dir / "summary.jsonl", terminal_record)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from dataclasses import dataclass
 from typing import Any, Callable, Optional
 
@@ -121,8 +122,7 @@ def task_has_recorded_launch_artifacts(task: dict, *, deps: TaskIdentityDeps) ->
     )
 
 
-def recorded_launch_safety_state(task: dict, *, deps: TaskIdentityDeps) -> tuple[str, str]:
-    """Fail-closed liveness check used before requeueing or duplicate dispatch."""
+def _recorded_launch_local_state(task: dict, deps: TaskIdentityDeps) -> tuple[str, str] | None:
     if not task_has_recorded_launch_artifacts(task, deps=deps):
         return "dead", "no recorded launch artifacts"
     if deps.local_launch_transport_alive(task):
@@ -144,19 +144,25 @@ def recorded_launch_safety_state(task: dict, *, deps: TaskIdentityDeps) -> tuple
         return "unknown", "recorded launch artifacts exist but node/last_node is missing"
     if not (deps.task_pids(task) or task.get("slurm_job_id")):
         return "unknown", "recorded launch artifacts exist but no backend pid/job id is available"
+    return None
+
+
+def _recorded_launch_probe_task(task: dict) -> dict:
     probe_task = dict(task)
     probe_task["status"] = "running"
-    probe_task["node"] = node
-    try:
-        res = deps.backend.batch_probe({"tasks": [probe_task]}).get(task.get("id"))
-    except Exception as exc:
-        return "unknown", f"backend probe raised {str(exc)[:160]}"
+    probe_task["node"] = task.get("node") or task.get("last_node")
+    return probe_task
+
+
+def _recorded_launch_probe_state(task: dict, res: dict | None) -> tuple[str, str]:
     if not res or res.get("state") == "unknown":
         err = (res or {}).get("error") or "backend probe returned unknown"
         return "unknown", str(err)[:200]
     if res.get("state") == "alive":
         fallback = str(res.get("probe_fallback") or "")
-        if terminal and (fallback == "windows_queue_accounting" or fallback.startswith("windows_parse_failed")):
+        if task.get("status") in ("done", "failed", "cancelled", "forgotten") and (
+            fallback == "windows_queue_accounting" or fallback.startswith("windows_parse_failed")
+        ):
             return (
                 "dead",
                 f"terminal Windows task only has unverified liveness fallback {fallback}; "
@@ -168,17 +174,24 @@ def recorded_launch_safety_state(task: dict, *, deps: TaskIdentityDeps) -> tuple
     return "unknown", f"unexpected backend state {res.get('state')!r}"
 
 
-def same_run_identity_live_artifact_reason(
+def recorded_launch_safety_state(task: dict, *, deps: TaskIdentityDeps) -> tuple[str, str]:
+    """Fail-closed liveness check for callers outside the dispatch planner."""
+    local = _recorded_launch_local_state(task, deps)
+    if local is not None:
+        return local
+    try:
+        res = deps.backend.batch_probe({"tasks": [_recorded_launch_probe_task(task)]}).get(task.get("id"))
+    except Exception as exc:
+        return "unknown", f"backend probe raised {str(exc)[:160]}"
+    return _recorded_launch_probe_state(task, res)
+
+
+def _terminal_launch_matches(
     task: dict,
     state: dict,
-    run_key=None,
-    identity_index: dict | None = None,
-    *,
-    deps: TaskIdentityDeps,
-) -> Optional[str]:
-    key = run_key if run_key is not None else task_run_identity(task)
-    if not key:
-        return None
+    key,
+    identity_index: dict | None,
+):
     target_id = task.get("id")
     if identity_index is None:
         tasks = state.get("tasks", [])
@@ -208,9 +221,106 @@ def same_run_identity_live_artifact_reason(
             continue
         if other.get("status") in ("queued", "running", "launching"):
             continue
-        if not task_has_recorded_launch_artifacts(other, deps=deps):
-            continue
-        launch_state, launch_reason = recorded_launch_safety_state(other, deps=deps)
+        yield other
+
+
+def _launch_probe_identity(task: dict, deps: TaskIdentityDeps) -> tuple:
+    pids = tuple(deps.task_pids(task) or ())
+    ticks = task.get("remote_pid_start_ticks") or {}
+    if not isinstance(ticks, dict):
+        ticks = {}
+    return (
+        task.get("status"), task.get("node") or task.get("last_node"), pids,
+        tuple((pid, ticks.get(str(pid), ticks.get(pid))) for pid in pids),
+        task.get("process_group"), task.get("launch_token"), task.get("started_at"),
+        task.get("exit_status_path"), task.get("exit_status_token"),
+        task.get("slurm_job_id"), task.get("local_ssh_pid"),
+    )
+
+
+@dataclass(frozen=True)
+class DispatchArtifactProbes:
+    valid_until: float
+    results: dict
+
+    def lookup(self, task: dict, deps: TaskIdentityDeps) -> dict | None:
+        if time.monotonic() >= self.valid_until:
+            return None
+        entry = self.results.get(task.get("id"))
+        return entry[1] if entry and entry[0] == _launch_probe_identity(task, deps) else None
+
+
+def collect_dispatch_artifact_probes(
+    state: dict,
+    *,
+    target_task_ids: set[str] | None = None,
+    deps: TaskIdentityDeps,
+) -> DispatchArtifactProbes:
+    """Probe prior launches for the queued identities in one backend batch."""
+    tasks = state.get("tasks", [])
+    queued = [
+        task for task in tasks
+        if task.get("status") == "queued"
+        and (not target_task_ids or task.get("id") in target_task_ids)
+    ]
+    signatures = {task.get("signature") for task in queued if task.get("signature")}
+    by_key: dict = {}
+    if signatures:
+        for task in tasks:
+            if (
+                task.get("signature") in signatures
+                and task.get("status") not in ("queued", "running", "launching")
+                and _recorded_launch_local_state(task, deps) is None
+            ):
+                by_key.setdefault(task_run_identity(task), []).append(task)
+    candidates = {}
+    if by_key:
+        index = {
+            "tasks_by_id": {t["id"]: t for t in tasks if t.get("id")},
+            "terminal_by_run_key": by_key,
+        }
+        for task in queued:
+            key = task_run_identity(task)
+            if key in by_key:
+                candidates.update(
+                    (other["id"], other)
+                    for other in _terminal_launch_matches(task, state, key, index)
+                    if other.get("id")
+                )
+    if not candidates:
+        return DispatchArtifactProbes(time.monotonic(), {})
+    results = deps.backend.batch_probe(
+        {"tasks": [_recorded_launch_probe_task(task) for task in candidates.values()]}
+    )
+    return DispatchArtifactProbes(time.monotonic() + 120, {
+        tid: (_launch_probe_identity(task, deps), results[tid])
+        for tid, task in candidates.items() if tid in results
+    })
+
+
+def same_run_identity_live_artifact_reason(
+    task: dict,
+    state: dict,
+    run_key=None,
+    identity_index: dict | None = None,
+    *,
+    artifact_probes: DispatchArtifactProbes | None = None,
+    deps: TaskIdentityDeps,
+) -> Optional[str]:
+    """Recheck live records using only a matching out-of-lock probe."""
+    key = run_key if run_key is not None else task_run_identity(task)
+    if not key:
+        return None
+    for other in _terminal_launch_matches(task, state, key, identity_index):
+        local = _recorded_launch_local_state(other, deps)
+        if local is None:
+            res = artifact_probes.lookup(other, deps) if artifact_probes else None
+            if res is None:
+                launch_state, launch_reason = "unknown", "waiting for prior launch liveness probe"
+            else:
+                launch_state, launch_reason = _recorded_launch_probe_state(other, res)
+        else:
+            launch_state, launch_reason = local
         if launch_state in ("alive", "unknown"):
             return (
                 f"run identity has {launch_state} launch artifacts in terminal task "

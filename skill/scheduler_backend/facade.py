@@ -4,7 +4,12 @@ from typing import Any, Callable, Mapping, Optional
 
 from .hybrid import HybridBackendDeps
 from .local_backend import LocalBackendRuntimeDeps
-from scheduler_windows.backend import WindowsBackendRuntimeDeps
+try:
+    from scheduler_slurm_lease.backend import SlurmLeaseBackendDeps, node_uses_slurm_lease
+    from scheduler_windows.backend import WindowsBackendRuntimeDeps
+except ModuleNotFoundError:
+    from ..scheduler_slurm_lease.backend import SlurmLeaseBackendDeps, node_uses_slurm_lease
+    from ..scheduler_windows.backend import WindowsBackendRuntimeDeps
 
 
 class Backend:
@@ -150,10 +155,35 @@ def build_local_backend_runtime_deps(namespace: Mapping[str, Any]) -> LocalBacke
     )
 
 
+def build_slurm_lease_backend_deps(namespace: Mapping[str, Any]) -> SlurmLeaseBackendDeps:
+    """Build SlurmLeaseBackend runtime deps from scheduler.py's compatibility namespace."""
+    time_mod = _ns(namespace, "time")
+    return SlurmLeaseBackendDeps(
+        node_configs=_ns(namespace, "NODES"),
+        remote_path_for_node=_ns(namespace, "_remote_path_for_node"),
+        apply_node_cmd_rewrites=_ns(namespace, "_apply_node_cmd_rewrites"),
+        rewrite_command_paths_for_node=_ns(namespace, "_rewrite_command_paths_for_node"),
+        inject_python_u=_ns(namespace, "_inject_python_u"),
+        maybe_wrap_docker=_ns(namespace, "_maybe_wrap_docker"),
+        run_on=_ns(namespace, "run_on"),
+        node_launch_extra_env=_ns(namespace, "_node_launch_extra_env"),
+        safe_extra_env_items=_ns(namespace, "_safe_extra_env_items"),
+        remember_last_placement=_ns(namespace, "_remember_last_placement"),
+        set_current_usage=_ns(namespace, "_set_current_usage"),
+        task_pids=_ns(namespace, "_task_pids"),
+        task_process_groups=_ns(namespace, "_task_process_groups"),
+        running_probe_timeout_s=_ns(namespace, "RUNNING_PROBE_TIMEOUT_S"),
+        now=time_mod.time,
+        sleep=time_mod.sleep,
+    )
+
+
 def build_hybrid_backend_deps(namespace: Mapping[str, Any]) -> HybridBackendDeps:
     return HybridBackendDeps(
         node_is_windows=_ns(namespace, "_node_is_windows"),
         local_backend_factory=_ns(namespace, "LocalBackend"),
         legacy_backend_factory=_ns(namespace, "LegacyExternalBackend"),
         windows_backend_factory=_ns(namespace, "WindowsBackend"),
+        node_is_slurm_lease=lambda node: node_uses_slurm_lease(node, _ns(namespace, "NODES")),
+        slurm_lease_backend_factory=namespace.get("SlurmLeaseBackend"),
     )

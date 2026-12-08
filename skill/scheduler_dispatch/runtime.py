@@ -246,6 +246,7 @@ def build_dispatch_runtime_exports(namespace: dict[str, Any]) -> dict[str, Any]:
         target_task_ids: Optional[set] = None,
         defer_launches: bool = False,
         max_queued: Optional[int] = None,
+        artifact_probes=None,
     ):
         return _ns(namespace, "_do_dispatch_impl")(
             state,
@@ -253,6 +254,7 @@ def build_dispatch_runtime_exports(namespace: dict[str, Any]) -> dict[str, Any]:
             target_task_ids=target_task_ids,
             defer_launches=defer_launches,
             max_queued=max_queued,
+            artifact_probes=artifact_probes,
             deps=_ns(namespace, "_dispatch_loop_deps")(),
         )
 
@@ -302,6 +304,7 @@ def build_dispatch_runtime_exports(namespace: dict[str, Any]) -> dict[str, Any]:
             progress_fn=progress_fn,
             deps=_ns(namespace, "_DeferredLaunchDeps")(
                 max_workers=_ns(namespace, "LAUNCH_EXEC_MAX_WORKERS"),
+                max_workers_per_node=_ns(namespace, "LAUNCH_EXEC_MAX_PER_NODE"),
                 commit_batch_size=_ns(namespace, "LAUNCH_COMMIT_BATCH_SIZE"),
                 commit_max_delay_s=_ns(namespace, "LAUNCH_COMMIT_MAX_DELAY_S"),
                 launch=_ns(namespace, "launch"),

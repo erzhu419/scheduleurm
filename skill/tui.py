@@ -34,7 +34,7 @@ try:
     from rich.text import Text
     from textual.app import App, ComposeResult
     from textual.binding import Binding
-    from textual.containers import Container
+    from textual.containers import Container, Horizontal, Vertical
     from textual.reactive import reactive
     from textual.screen import ModalScreen
     from textual.widgets import DataTable, Footer, Header, Input, Static
@@ -45,13 +45,19 @@ except ImportError:
 
 sys.path.insert(0, str(Path(__file__).parent))
 import scheduler as sch  # noqa: E402
-from scheduler_probe.processes import external_display_tasks  # noqa: E402
+try:
+    import tui_codex_panel as codex_panel  # noqa: E402
+except Exception:
+    codex_panel = None
+from scheduler_probe.processes import DEFAULT_PROBE_UNKNOWN_WARN_S, external_display_tasks  # noqa: E402
+from scheduler_watch.watcher_state import pid_cmdline_is_watcher  # noqa: E402
 
 _SCHED_SOURCE = Path(getattr(sch, "__file__", Path(__file__).with_name("scheduler.py"))).resolve()
 _TUI_SOURCE = Path(__file__).resolve()
 _OWNER_SOURCE = Path(sch._format_task_owner.__code__.co_filename).resolve()
 _PROCESS_SOURCE = Path(external_display_tasks.__code__.co_filename).resolve()
 _DISPLAY_READER_SOURCE = _TUI_SOURCE.with_name("scheduler_tui_snapshot.py")
+_CODEX_PANEL_SOURCE = _TUI_SOURCE.with_name("tui_codex_panel.py")
 _NODE_INVENTORY_MODULE = sys.modules.get("scheduler_node.inventory")
 _NODE_INVENTORY_SOURCE = Path(
     getattr(_NODE_INVENTORY_MODULE, "__file__", _SCHED_SOURCE)
@@ -59,10 +65,12 @@ _NODE_INVENTORY_SOURCE = Path(
 _SOURCE_MTIMES = {}
 _DISPLAY_FILE_CACHE = {}
 _DISPLAY_CACHE_LOCK = Lock()
-PROBE_UNKNOWN_WARN_S = max(0, int(os.environ.get("SCHEDULEURM_TUI_PROBE_UNKNOWN_WARN_S", "180")))
+PROBE_UNKNOWN_WARN_S = max(0, int(os.environ.get(
+    "SCHEDULEURM_TUI_PROBE_UNKNOWN_WARN_S", str(DEFAULT_PROBE_UNKNOWN_WARN_S),
+)))
 TERMINAL_TASK_STATUSES = frozenset({"done", "failed", "cancelled"})
 for _src in (_SCHED_SOURCE, _TUI_SOURCE, _NODE_INVENTORY_SOURCE, _OWNER_SOURCE,
-             _PROCESS_SOURCE, _DISPLAY_READER_SOURCE):
+             _PROCESS_SOURCE, _DISPLAY_READER_SOURCE, _CODEX_PANEL_SOURCE):
     try:
         _SOURCE_MTIMES[_src] = _src.stat().st_mtime_ns
     except OSError:
@@ -262,15 +270,30 @@ def _node_tail_summary(n):
         cpu_s = f"cpu={observed_free}/{total_cpu} live{control_s}"
     else:
         cpu_s = f"cpu={n.get('free_cpu','?')}/{total_cpu}"
+    lease_s = ""
+    if n.get("slurm_lease_active"):
+        l_cnt = int(n.get("slurm_lease_count") or 0)
+        l_used = int(n.get("slurm_lease_slots_used") or 0)
+        l_tot = int(n.get("slurm_lease_slots_total") or 0)
+        qos = str(n.get("slurm_qos") or "")
+        q_used = int(n.get("slurm_qos_cpus_used") or 0)
+        q_max = int(n.get("slurm_qos_max_total_cpus") or 0)
+        if l_cnt > 0:
+            lease_s = f"lease={l_cnt}({l_used}/{l_tot}c)"
+        elif q_max > 0:
+            lease_s = f"lease=0({qos}:{q_used}/{q_max}c)"
+        else:
+            lease_s = f"lease=0({qos or 'slurm'})"
     claim_s = sch._format_node_claim_summary(n)
     claim_s = claim_s.strip() if claim_s else ""
     return "  ".join(
-        s for s in (reservation_s, cpu_s, load_s, ram_s, claim_s) if s
+        s for s in (reservation_s, cpu_s, lease_s, load_s, ram_s, claim_s) if s
     )
 
 
 def _node_summary_line(nodes):
-    if not nodes: return "(probe pending...)"
+    if not nodes:
+        return "(no nodes configured)" if not _configured_probe_names() else "(probe pending...)"
     ordered = sorted((n for n in nodes if _node_summary_visible(n)), key=_node_sort_key)
     if not ordered:
         return "(no visible nodes)"
@@ -330,8 +353,10 @@ def _watcher_status_line():
         return "WATCHER UNKNOWN: invalid watcher state"
     pid = raw.get("pid")
     try:
-        alive = bool(pid) and Path(f"/proc/{int(pid)}").exists()
+        alive = sch._pid_alive_local(pid)
     except (TypeError, ValueError):
+        alive = False
+    if alive and pid_cmdline_is_watcher(pid) is False:
         alive = False
     if not alive:
         return f"WATCHER DOWN: pid={pid or '?'} is not alive; queue statuses may be stale"
@@ -581,7 +606,7 @@ def _node_probe_cache_snapshot(max_age_s: int):
         cached = {}
 
     nodes = []
-    complete = bool(expected)
+    complete = True
     for name in expected:
         rec = cached.get(name) if isinstance(cached, dict) else None
         if isinstance(rec, dict):
@@ -657,6 +682,7 @@ def _prepare_display_snapshot(snap):
     tasks = active + external_display_tasks(
         {"tasks": active}, snap.get("nodes", []),
         is_control_process=sch._is_scheduler_control_process,
+        probe_unknown_warn_s=PROBE_UNKNOWN_WARN_S,
     )
     search = {}
     for task in tasks:
@@ -667,6 +693,39 @@ def _prepare_display_snapshot(snap):
         ))
         search[task["id"]] = "\n".join(fields).lower()
     return {**snap, "display_tasks": tasks, "display_search": search}
+
+
+def _safe_codex_snapshot():
+    if codex_panel is None:
+        return {"available": False, "accounts": []}
+    try:
+        return codex_panel.read_codex_panel_snapshot()
+    except Exception as exc:
+        return {"available": False, "reason": str(exc), "accounts": []}
+
+
+class CodexOptionRow(Static):
+    """Clickable single-line Codex gear selector row (AUTO or specific account)."""
+
+    def __init__(self, option_alias, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.option_alias = option_alias
+
+    def on_click(self, event) -> None:
+        handler = getattr(self.app, "_on_codex_option_clicked", None)
+        if handler:
+            handler(self.option_alias)
+            event.stop()
+
+
+class CodexRefreshBadge(Static):
+    """Clickable badge to trigger a non-blocking background Codex quota probe."""
+
+    def on_click(self, event) -> None:
+        handler = getattr(self.app, "action_refresh_codex_quotas", None)
+        if handler:
+            handler(silent=False)
+            event.stop()
 
 
 def _probe_snapshot():
@@ -704,6 +763,7 @@ def _probe_snapshot():
         "nodes": node_snap["nodes"],
         "ts": node_snap["ts"],
         "node_source": node_snap["source"],
+        "codex": _safe_codex_snapshot(),
     })
 
 
@@ -721,6 +781,7 @@ def _fast_snapshot():
         "nodes": node_snap["nodes"],
         "ts": node_snap["ts"],
         "node_source": node_snap["source"],
+        "codex": _safe_codex_snapshot(),
     })
 
 
@@ -736,13 +797,32 @@ def _merge_fast_snapshot(previous: dict, fast: dict) -> dict:
         fast["ts"] = previous_ts
         fast["node_source"] = previous.get("node_source", "live-probe")
         fast = _prepare_display_snapshot(fast)
+    if "codex" not in fast and "codex" in previous:
+        fast["codex"] = previous["codex"]
     return fast
 
 
 class SchedulerTUI(App):
     CSS = """
     Screen { layout: vertical; }
-    #node_summary { height: auto; min-height: 3; padding: 0 1; color: $text-muted; }
+    #top_bar { height: auto; width: 100%; align-vertical: middle; }
+    #node_summary { width: 1fr; height: auto; min-height: 3; padding: 0 1; color: $text-muted; }
+    #codex_panel {
+        width: 44;
+        height: auto;
+        padding: 0 1;
+        border-left: solid $panel-lighten-1;
+    }
+    #codex_panel.hidden { display: none; }
+    #codex_header_row { height: 1; width: 100%; }
+    #codex_header { width: 1fr; height: 1; }
+    #codex_refresh_btn { width: auto; height: 1; color: $text-muted; }
+    #codex_refresh_btn:hover { color: $accent; background: $boost; }
+    #codex_options { height: auto; width: 100%; }
+    .codex_row { height: 1; width: 100%; }
+    .codex_row:hover { background: $boost; }
+    .codex_row.selected { background: $primary-darken-2; }
+    #codex_footer { height: 1; width: 100%; color: $text-muted; }
     #filter_input { display: none; height: 3; }
     #filter_input.visible { display: block; }
     DataTable { height: 1fr; }
@@ -766,7 +846,10 @@ class SchedulerTUI(App):
         Binding("P", "bump_priority(-1)", "↓prio"),
         Binding("l", "view_log", "Log"),
         Binding("c", "copy_id", "Copy ID"),
+        Binding("g", "cycle_codex_gear", "Codex档"),
+        Binding("G", "codex_auto", "自动档"),
         Binding("ctrl+r", "refresh_now", "Refresh"),
+        Binding("escape", "close_filter", "", show=False),
         Binding("ctrl+c", "quit", "Quit"),
     ]
 
@@ -782,6 +865,11 @@ class SchedulerTUI(App):
         self._fast_refreshing = False
         self._rendered_rows = {}
         self._summary_text = None
+        self._codex_option_keys = []
+        self._codex_row_widgets = {}
+        self._codex_last_known = {}
+        self._codex_refreshing = False
+        self._codex_last_auto_probe_at = 0.0
         self.column_order, self.column_widths = _load_tui_layout()
         self._table_layout_sig = None
         self._column_drag = None
@@ -792,8 +880,19 @@ class SchedulerTUI(App):
         # markup=False: node_summary contains literal text only (no [bold] etc) and probe error
         # strings can include `[` `]` (e.g. ssh argv `['ssh', '-o', 'BatchMode=yes']`) which Rich
         # would otherwise parse as malformed markup and raise "Expected markup value".
-        yield Static("(loading...)", id="node_summary", markup=False)
-        yield Input(placeholder="filter (id/project/location/owner/sig/desc) — Enter to apply, Esc to close", id="filter_input")
+        with Horizontal(id="top_bar"):
+            yield Static("(loading...)", id="node_summary", markup=False)
+            with Vertical(id="codex_panel", classes="hidden"):
+                with Horizontal(id="codex_header_row"):
+                    yield Static("Codex 路由", id="codex_header")
+                    yield CodexRefreshBadge("[↻]", id="codex_refresh_btn")
+                yield Vertical(id="codex_options")
+                yield Static("", id="codex_footer")
+        yield Input(
+            placeholder="filter (id/project/location/owner/sig/desc) — Enter to apply, Esc to close",
+            id="filter_input",
+            disabled=True,
+        )
         yield SchedulerDataTable(id="task_table", zebra_stripes=True, cursor_type="row")
         yield Footer()
 
@@ -801,6 +900,7 @@ class SchedulerTUI(App):
         table = self.query_one(DataTable)
         table.show_row_labels = False
         self._apply_table_columns(table)
+        table.focus()
         # Initial probe + render. Subsequent probes via interval timer.
         # We render only on probe-complete or user action — periodic rendering caused
         # cursor/scroll to snap back to top mid-scroll. Runtime/eta numbers therefore
@@ -1039,12 +1139,19 @@ class SchedulerTUI(App):
     def action_toggle_filter(self):
         inp = self.query_one("#filter_input", Input)
         if inp.has_class("visible"):
-            inp.remove_class("visible")
-            inp.value = ""; self.text_filter = ""
-            self._render_from_cache()
+            self.action_close_filter()
         else:
+            inp.disabled = False
             inp.add_class("visible")
             inp.focus()
+
+    def action_close_filter(self):
+        inp = self.query_one("#filter_input", Input)
+        inp.remove_class("visible")
+        inp.value = ""; self.text_filter = ""
+        inp.disabled = True
+        self.query_one(DataTable).focus()
+        self._render_from_cache()
 
     def on_input_changed(self, event):
         if event.input.id == "filter_input":
@@ -1057,6 +1164,232 @@ class SchedulerTUI(App):
 
     def action_refresh_now(self):
         self._kick_probe()
+        self.action_refresh_codex_quotas(silent=True)
+
+    def action_codex_auto(self):
+        self._on_codex_option_clicked(None)
+
+    def action_cycle_codex_gear(self):
+        csnap = self._snap.get("codex")
+        if not csnap or not csnap.get("available"):
+            self.notify("Codex 账号路由器未启用", severity="warning", timeout=2)
+            return
+        aliases = [a["alias"] for a in (csnap.get("accounts") or [])]
+        if not aliases:
+            return
+        order = [None, *aliases]
+        cur = csnap.get("manual_alias") if csnap.get("mode") == "manual" else None
+        try:
+            next_target = order[(order.index(cur) + 1) % len(order)]
+        except ValueError:
+            next_target = None
+        self._on_codex_option_clicked(next_target)
+
+    def _on_codex_option_clicked(self, option_alias):
+        if codex_panel is None:
+            self.notify("Codex 路由器模块不可用", severity="warning", timeout=2)
+            return
+        try:
+            res = codex_panel.apply_codex_gear_selection(
+                option_alias,
+                mode="priority",
+                transition="next-gap",
+            )
+        except Exception as exc:
+            self.notify(f"切档失败: {exc}", severity="error", timeout=4)
+            return
+        if not res.get("ok"):
+            self.notify(f"切档失败: {res.get('error', 'unknown')}", severity="error", timeout=4)
+            return
+        self._snap["codex"] = _safe_codex_snapshot()
+        self._render_codex_panel()
+        if option_alias is None:
+            self.notify("Codex → 自动档 (AUTO · 按规则平滑换档)", timeout=3)
+        else:
+            label = res.get("email") or option_alias
+            self.notify(f"Codex → 手动档 {label} (gap平滑换档，不杀在跑任务)", timeout=3)
+
+    def action_refresh_codex_quotas(self, *, silent: bool = False):
+        if codex_panel is None or self._codex_refreshing:
+            return
+        csnap = self._snap.get("codex")
+        if not csnap or not csnap.get("available"):
+            return
+        self._codex_refreshing = True
+        self._codex_last_auto_probe_at = time.time()
+        try:
+            self.query_one("#codex_refresh_btn", Static).update("[…]")
+        except Exception:
+            pass
+        if not silent:
+            self.notify("正在后台刷新 Codex 额度...", timeout=2)
+        self._refresh_codex_quotas_worker()
+
+    @work(thread=True, exclusive=False, group="codex-quota")
+    def _refresh_codex_quotas_worker(self):
+        ok = False
+        try:
+            if codex_panel is not None:
+                ok = bool(codex_panel.refresh_codex_quotas())
+        except Exception:
+            ok = False
+        new_snap = _safe_codex_snapshot()
+        self.call_from_thread(self._finish_codex_quota_refresh, new_snap, ok)
+
+    def _finish_codex_quota_refresh(self, new_snap: dict, ok: bool):
+        self._codex_refreshing = False
+        if isinstance(new_snap, dict):
+            self._snap["codex"] = new_snap
+        self._render_codex_panel()
+        try:
+            self.query_one("#codex_refresh_btn", Static).update("[↻]")
+        except Exception:
+            pass
+
+    def _format_codex_auto_row(self, csnap: dict) -> Text:
+        is_auto = csnap.get("mode") == "auto"
+        auto_alias = csnap.get("auto_alias") or ""
+        t = Text(no_wrap=True, overflow="ellipsis")
+        if is_auto:
+            t.append("● ", style="bold cyan")
+            t.append("AUTO ", style="bold cyan")
+            t.append("按规则", style="cyan")
+            if auto_alias:
+                t.append(f" →{auto_alias[:14]}", style="bold white")
+        else:
+            t.append("○ ", style="dim")
+            t.append("AUTO ", style="bold")
+            t.append("按规则自动 (点此切回)", style="dim")
+        return t
+
+    def _format_codex_account_row(self, csnap: dict, acct: dict) -> Text:
+        alias = str(acct.get("alias") or "")
+        is_auto_mode = csnap.get("mode") == "auto"
+        is_manual_sel = bool(acct.get("is_manual_selected"))
+        is_auto_rec = bool(is_auto_mode and acct.get("is_auto_recommended"))
+
+        rem = acct.get("remaining_pct")
+        if rem is None and acct.get("used_pct") is not None:
+            rem = max(0.0, min(100.0, 100.0 - float(acct["used_pct"])))
+        vch = acct.get("vouchers")
+        v_exp = acct.get("next_voucher_str") or "-"
+        stale_quota = False
+        if rem is not None:
+            self._codex_last_known[alias] = {
+                "remaining_pct": rem,
+                "vouchers": vch,
+                "next_voucher_str": v_exp,
+            }
+        elif alias in self._codex_last_known:
+            prev = self._codex_last_known[alias]
+            rem = prev.get("remaining_pct")
+            vch = prev.get("vouchers")
+            v_exp = prev.get("next_voucher_str") or "-"
+            stale_quota = True
+
+        run_cnt = int(acct.get("running") or 0)
+        t = Text(no_wrap=True, overflow="ellipsis")
+        if is_manual_sel:
+            t.append("● ", style="bold green")
+            t.append(f"{alias[:14]:<14} ", style="bold green")
+        elif is_auto_rec:
+            t.append("→ ", style="bold cyan")
+            t.append(f"{alias[:14]:<14} ", style="bold cyan")
+        else:
+            t.append("○ ", style="dim")
+            t.append(f"{alias[:14]:<14} ", style="")
+
+        if rem is None:
+            t.append("余 --% ", style="dim")
+        else:
+            rem_val = float(rem)
+            rem_style = (
+                "bold red" if rem_val <= 5.0 else ("yellow" if rem_val <= 30.0 else "green")
+            )
+            if stale_quota:
+                rem_style = "dim " + rem_style
+            t.append(f"余{int(round(rem_val)):>3}% ", style=rem_style)
+
+        if vch:
+            t.append(f"{int(vch)}v {str(v_exp):<5} ", style="dim")
+        else:
+            t.append("   -     ", style="dim")
+
+        run_style = "bold yellow" if run_cnt > 0 else "dim"
+        t.append(f"run:{run_cnt}", style=run_style)
+        return t
+
+    def _render_codex_panel(self):
+        try:
+            panel = self.query_one("#codex_panel", Vertical)
+        except Exception:
+            return
+        csnap = self._snap.get("codex")
+        if not isinstance(csnap, dict) or not csnap.get("available"):
+            panel.add_class("hidden")
+            return
+        panel.remove_class("hidden")
+
+        is_manual = csnap.get("mode") == "manual"
+        header = Text(no_wrap=True, overflow="ellipsis")
+        header.append("Codex 路由 ", style="bold")
+        if is_manual:
+            header.append("[手动档]", style="bold green")
+        else:
+            header.append("[自动档]", style="bold cyan")
+        self.query_one("#codex_header", Static).update(header)
+        self.query_one("#codex_refresh_btn", Static).update("[…]" if self._codex_refreshing else "[↻]")
+
+        accounts = list(csnap.get("accounts") or [])
+        desired_keys = [None, *[str(a.get("alias") or "") for a in accounts]]
+        opts_box = self.query_one("#codex_options", Vertical)
+        if desired_keys != self._codex_option_keys:
+            opts_box.remove_children()
+            self._codex_row_widgets = {}
+            for key in desired_keys:
+                row_widget = CodexOptionRow(key, "", classes="codex_row")
+                opts_box.mount(row_widget)
+                self._codex_row_widgets[key] = row_widget
+            self._codex_option_keys = desired_keys
+
+        # Update AUTO row
+        auto_row = self._codex_row_widgets.get(None)
+        if auto_row is not None:
+            auto_row.update(self._format_codex_auto_row(csnap))
+            auto_row.set_class(not is_manual, "selected")
+
+        # Update per-account rows
+        for acct in accounts:
+            alias = str(acct.get("alias") or "")
+            row = self._codex_row_widgets.get(alias)
+            if row is not None:
+                row.update(self._format_codex_account_row(csnap, acct))
+                row.set_class(bool(acct.get("is_manual_selected")), "selected")
+
+        # Update footer summary
+        total_run = int(csnap.get("total_running") or 0)
+        override = csnap.get("manual_override") or {}
+        footer = Text(no_wrap=True, overflow="ellipsis")
+        if is_manual:
+            trans = str(override.get("transition") or "next-gap")
+            trans_lbl = "gap换档" if trans == "next-gap" else "静默换档"
+            footer.append(trans_lbl, style="green")
+            if override.get("until_redeem"):
+                footer.append("·领券回自动", style="cyan")
+        else:
+            footer.append("自动规则", style="cyan")
+        footer.append(" · ", style="dim")
+        footer.append(f"跑中:{total_run}", style="bold yellow" if total_run > 0 else "dim")
+        footer.append(" · 点击/g切档", style="dim")
+        self.query_one("#codex_footer", Static).update(footer)
+
+        # Auto-refresh missing or stale (>3m) quota cache in background (rate-limited >=30s)
+        if (
+            csnap.get("needs_refresh")
+            and not self._codex_refreshing
+            and (time.time() - self._codex_last_auto_probe_at) >= 30.0
+        ):
+            self.action_refresh_codex_quotas(silent=True)
 
     def _selected_task_id(self):
         table = self.query_one(DataTable)
@@ -1078,26 +1411,26 @@ class SchedulerTUI(App):
     def action_bump_priority(self, direction: int):
         tid = self._selected_task_id()
         if not tid: return
-        import fcntl
+        from scheduler_file_lock import LOCK_EX, LOCK_UN, flock
         lp = sch.LOCK_FILE
         with open(lp, "r+") as lf:
-            fcntl.flock(lf, fcntl.LOCK_EX)
+            flock(lf, LOCK_EX)
             state = sch.load_state()
             target = next((t for t in state["tasks"] if t["id"] == tid), None)
             if not target or target.get("status") != "queued":
-                fcntl.flock(lf, fcntl.LOCK_UN); return
+                flock(lf, LOCK_UN); return
             same_prio = [t for t in state["tasks"]
                          if t.get("status") == "queued" and t.get("priority") == target.get("priority")]
             same_prio.sort(key=lambda t: t.get("submitted_at") or 0)
             try: idx = same_prio.index(target)
             except ValueError:
-                fcntl.flock(lf, fcntl.LOCK_UN); return
+                flock(lf, LOCK_UN); return
             new_idx = idx - direction
             if 0 <= new_idx < len(same_prio) and new_idx != idx:
                 neighbor = same_prio[new_idx]
                 target["submitted_at"], neighbor["submitted_at"] = neighbor["submitted_at"], target["submitted_at"]
             sch.save_state(state)
-            fcntl.flock(lf, fcntl.LOCK_UN)
+            flock(lf, LOCK_UN)
         # Update cache immediately so render reflects new order.
         self._snap["state"] = state
         self._snap.pop("display_tasks", None)
@@ -1204,6 +1537,7 @@ class SchedulerTUI(App):
             if summary != self._summary_text:
                 self.query_one("#node_summary", Static).update(summary)
                 self._summary_text = summary
+            self._render_codex_panel()
             if "display_tasks" not in snap:
                 snap = _prepare_display_snapshot(snap)
             tasks = list(snap["display_tasks"])

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import Any, Mapping, Optional
+import tempfile
 
 
 def _ns(namespace: Mapping[str, Any], name: str) -> Any:
@@ -78,7 +79,7 @@ def build_launch_staging_runtime_exports(namespace: dict[str, Any]) -> dict[str,
                 getpid=os_mod.getpid,
                 now=time_mod.time,
                 run_subprocess=_ns(namespace, "_run_control_subprocess"),
-                tmp_dir="/tmp",
+                tmp_dir=tempfile.gettempdir(),
             ),
         )
 

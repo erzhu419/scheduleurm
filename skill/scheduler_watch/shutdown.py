@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import signal
+import subprocess
 import threading
 
 
@@ -26,6 +27,14 @@ def watcher_shutdown_requested() -> bool:
 
 
 def terminate_control_process_group(pgid: int, sig=signal.SIGTERM) -> None:
+    if os.name == "nt":
+        subprocess.run(
+            ["taskkill", "/PID", str(int(pgid)), "/T", "/F"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+            check=False,
+        )
+        return
     try:
         os.killpg(int(pgid), sig)
         return

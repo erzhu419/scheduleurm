@@ -39,6 +39,35 @@ is required.
 | `remote_path_prefixes` | Absolute local project roots mapped into that destination |
 | `ssh_proxy_jump` / `ssh_proxy_jumps` | Optional jump aliases; SSH config can also supply these |
 | `monitor_only` | Probe a login node without dispatching tasks there |
+| `slurm_lease` | Set `true` to dispatch via zero-sudo shared Slurm lease jobs instead of direct SSH / sudo |
+| `slurm_lease_node` | Target Slurm compute node name (defaults to the inventory key) |
+| `slurm_lease_partition` | Slurm partition for lease allocations (default: `cpu`) |
+| `slurm_lease_qos` | Slurm QoS for lease allocations (set `""` if your cluster uses no `--qos` flag) |
+| `slurm_lease_max_total_cpus` | Total CPU budget cap across the account's Slurm jobs (`0` = uncapped) |
+| `slurm_lease_cpus_per_slot` | Slurm CPUs allocated per Scheduleurm CPU slot (default: `1`) |
+| `slurm_lease_max_jobs` | Maximum concurrent active Slurm jobs allowed for this account (default: `8`) |
+| `slurm_lease_chunk_cpus` | Minimum CPU chunk size when creating a new Slurm lease job (default: `8`) |
+| `slurm_lease_idle_timeout_s` | Seconds an empty lease waits before exiting cleanly (default: `180`) |
+| `slurm_lease_root` | Shared NFS directory for lease coordination (defaults to `<remote_workspace_root>/.slurm_leases` or `~/scheduleurm_work/.slurm_leases`) |
+| `slurm_bin_dir` | Optional Slurm `bin` directory on the login node (auto-discovers `$PATH` and `/cm/shared/apps/slurm/*/bin` when omitted) |
+
+### Slurm Lease Nodes (Zero-Sudo HPC)
+
+On Slurm-managed HPC clusters where out-of-band ("shadow") SSH processes on
+compute nodes are prohibited, enable `"slurm_lease": true` on each compute node
+and point `"host"` at your normal-user login node SSH alias (remove any legacy
+`"sudo_ssh_host"` / `"sudo_ssh_run_as"` fields). Scheduleurm submits normal
+`sbatch` lease jobs and runs all tasks inside those Slurm allocations so every
+workload is natively visible and accounted for in `squeue` / Slurm cgroups.
+
+Multiple Scheduleurm clients (across Linux, WSL, and Windows) sharing the same
+cluster account automatically share and pack into the same Slurm leases when
+configured with the same NFS `slurm_lease_root`. Leases exit automatically after
+`slurm_lease_idle_timeout_s` of inactivity.
+
+An explicit empty `{}` `nodes.json` starts the scheduler with zero configured
+nodes (useful for inspecting the TUI on a fresh Windows install before adding
+hosts).
 
 Restart `systemctl --user restart scheduler` after changing nodes. When using a
 custom file, also supply `SCHEDULEURM_NODES_FILE` to the watcher service and MCP

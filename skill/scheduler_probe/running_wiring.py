@@ -19,6 +19,7 @@ from scheduler_running.snapshots import (
 )
 from .sudo_cpu import SudoCpuBatchProbeDeps
 from scheduler_failure.terminal_snapshot import TerminalDiagnosticsSnapshotDeps
+from scheduler_slurm_lease.backend import SlurmLeaseProbeDeps
 from scheduler_windows.host_extras import WindowsHostExtrasDeps
 from scheduler_windows.probe import WindowsNodeProbeDeps
 
@@ -57,12 +58,12 @@ def build_remote_exec_deps(namespace: Mapping[str, Any]) -> RemoteExecDeps:
         expanduser=os_mod.path.expanduser,
         pipe=subprocess_mod.PIPE,
         devnull=subprocess_mod.DEVNULL,
-        sigkill=signal_mod.SIGKILL,
+        sigkill=getattr(signal_mod, "SIGKILL", signal_mod.SIGTERM),
         sigterm=signal_mod.SIGTERM,
         route_probe_max_workers=_ns(namespace, "PROBE_ROUTE_MAX_WORKERS"),
-        transport_guard=lambda args: transport_guard(
+        transport_guard=lambda args, wait_s=60: transport_guard(
             args, root=_ns(namespace, "STATE_DIR") / "transport_coord",
-            check_shutdown=_ns(namespace, "_raise_if_watcher_shutdown")),
+            check_shutdown=_ns(namespace, "_raise_if_watcher_shutdown"), wait_s=wait_s),
         transport_load=lambda route: transport_load(
             _ns(namespace, "STATE_DIR") / "transport_coord", route),
     )
@@ -117,6 +118,15 @@ def build_sudo_cpu_batch_probe_deps(namespace: Mapping[str, Any]) -> SudoCpuBatc
     )
 
 
+def build_slurm_lease_probe_deps(namespace: Mapping[str, Any]) -> SlurmLeaseProbeDeps:
+    time_mod = _ns(namespace, "time")
+    return SlurmLeaseProbeDeps(
+        node_configs=_ns(namespace, "NODES"),
+        run_on=_ns(namespace, "run_on"),
+        now=time_mod.time,
+    )
+
+
 def build_probe_node_deps(namespace: Mapping[str, Any]) -> ProbeNodeDeps:
     time_mod = _ns(namespace, "time")
     return ProbeNodeDeps(
@@ -128,6 +138,7 @@ def build_probe_node_deps(namespace: Mapping[str, Any]) -> ProbeNodeDeps:
         run_on=_ns(namespace, "run_on"),
         probe_windows_host_extras=_ns(namespace, "_probe_windows_host_extras"),
         sleep=time_mod.sleep,
+        probe_slurm_lease_batch=namespace.get("_probe_slurm_lease_nodes_batch"),
     )
 
 
@@ -141,6 +152,7 @@ def build_probe_all_deps(namespace: Mapping[str, Any]) -> ProbeAllDeps:
         probe_node=_ns(namespace, "probe_node"),
         fold_claims_into_probe=_ns(namespace, "_fold_claims_into_probe"),
         load_probe_cache=_ns(namespace, "_load_node_probe_cache"),
+        probe_slurm_lease_batch=namespace.get("_probe_slurm_lease_nodes_batch"),
     )
 
 

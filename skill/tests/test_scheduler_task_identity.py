@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
+
+from skill.scheduler_task import identity
 from skill.scheduler_task_identity import (
     TaskIdentityDeps,
     active_or_unsynced_result_status,
+    collect_dispatch_artifact_probes,
     legacy_external_state_is_terminal,
     recorded_launch_safety_state,
     same_declared_path,
@@ -18,8 +22,7 @@ class _Backend:
         self.result = result
 
     def batch_probe(self, state):
-        task_id = state["tasks"][0]["id"]
-        return {task_id: self.result}
+        return {task["id"]: self.result for task in state["tasks"]}
 
 
 def _deps(result=None, pids=None, transport_alive=False):
@@ -103,7 +106,10 @@ def test_same_run_identity_live_artifact_reason_ignores_ancestor_artifacts():
 
     sibling = _base_task(id="sibling", status="failed", remote_pids=[12], node="node001")
     state["tasks"].append(sibling)
-    reason = same_run_identity_live_artifact_reason(child, state, deps=_deps(result={"state": "alive"}))
+    deps = _deps(result={"state": "alive"})
+    probes = collect_dispatch_artifact_probes(state, deps=deps)
+    assert set(probes.results) == {"sibling"}
+    reason = same_run_identity_live_artifact_reason(child, state, artifact_probes=probes, deps=deps)
 
     assert "terminal task sibling" in reason
 
@@ -130,12 +136,64 @@ def test_same_run_identity_live_artifact_reason_uses_prebuilt_index():
         "terminal_by_run_key": {key: [sibling]},
     }
 
+    deps = _deps(result={"state": "alive"})
     reason = same_run_identity_live_artifact_reason(
         task,
         state,
         key,
         identity_index,
-        deps=_deps(result={"state": "alive"}),
+        artifact_probes=collect_dispatch_artifact_probes(state, deps=deps),
+        deps=deps,
     )
 
     assert "terminal task sibling" in reason
+
+
+def test_dispatch_artifact_probes_batch_targets_and_fail_closed_on_stale_result(monkeypatch):
+    from skill.scheduler import _dispatch_artifact_probes_outside_lock
+    from skill import scheduler
+
+    previous = _base_task(id="old", status="cancelled", last_node="node001", remote_pids=[12])
+    previous2 = dict(previous, id="old2", remote_pids=[13])
+    queued = _base_task(id="queued", status="queued")
+    unrelated = dict(previous, id="unrelated", signature="other")
+    unrelated_queued = dict(queued, id="q2", signature="other")
+    state = {"tasks": [previous, previous2, queued, unrelated, unrelated_queued]}
+    locked = False
+    calls = []
+
+    @contextmanager
+    def state_lock(**kwargs):
+        nonlocal locked
+        assert kwargs == {"shared": True, "purpose": "test:artifacts:snapshot"}
+        locked = True
+        yield
+        locked = False
+
+    def probe(batch):
+        assert not locked
+        assert [(t["id"], t["status"], t["node"]) for t in batch["tasks"]] == [
+            ("old", "running", "node001"), ("old2", "running", "node001"),
+        ]
+        calls.append("batch")
+        return {"old": {"state": "dead"}, "old2": {"state": "dead"}}
+
+    deps = _deps()
+    monkeypatch.setattr(deps.backend, "batch_probe", probe)
+    monkeypatch.setattr(scheduler, "_task_identity_deps", lambda: deps)
+    monkeypatch.setattr(scheduler, "state_lock", state_lock)
+    monkeypatch.setattr(scheduler, "load_state", lambda: state)
+    probes = _dispatch_artifact_probes_outside_lock("test:artifacts", task_ids={"queued"})
+    assert calls == ["batch"]
+
+    def reason(task=queued):
+        return same_run_identity_live_artifact_reason(task, state, artifact_probes=probes, deps=deps)
+
+    assert reason() is None
+    assert "waiting for prior launch liveness probe" in reason(unrelated_queued)
+    previous["remote_pid_start_ticks"] = {"12": 234}
+    assert "waiting for prior launch liveness probe" in reason()
+    previous.pop("remote_pid_start_ticks")
+    monkeypatch.setattr(identity.time, "monotonic", lambda: probes.valid_until)
+    assert "waiting for prior launch liveness probe" in reason()
+    assert calls == ["batch"]

@@ -5,6 +5,7 @@ from __future__ import annotations
 import shlex
 import hashlib
 import os
+import posixpath
 import shutil
 import subprocess
 import tempfile
@@ -117,17 +118,19 @@ def _verify_target_ckpt(
     resume_path = source_loc.get("path")
     try:
         if resume_path:
-            source_root = os.path.normpath(source_ckpt_dir)
-            source_resume = os.path.normpath(str(resume_path))
+            path_module = os.path if deps.node_is_windows(source_loc.get("node")) else posixpath
+            source_root = path_module.normpath(source_ckpt_dir)
+            source_resume = path_module.normpath(str(resume_path))
             try:
-                inside_source = os.path.commonpath(
+                inside_source = path_module.commonpath(
                     [source_root, source_resume]) == source_root
             except ValueError:
                 inside_source = False
             if inside_source:
-                target_resume = os.path.join(
+                target_paths = os.path if deps.node_is_windows(target_node) else posixpath
+                target_resume = target_paths.join(
                     target_ckpt_dir,
-                    os.path.relpath(source_resume, source_root),
+                    path_module.relpath(source_resume, source_root).replace("\\", "/"),
                 )
             else:
                 target_resume = deps.remote_path_for_node(

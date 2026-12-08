@@ -40,6 +40,7 @@ class WatchCommandDeps:
     sleep: Callable[[float], Any]
     start_eta_periodic_refresh: Callable[[], bool] = lambda: False
     stop_eta_periodic_refresh: Callable[[], Any] = lambda: None
+    is_watcher_pid: Callable[[Any], bool | None] | None = None
 
 
 def _refuse_duplicate_watcher(deps: WatchCommandDeps) -> None:
@@ -47,7 +48,14 @@ def _refuse_duplicate_watcher(deps: WatchCommandDeps) -> None:
         return
     try:
         existing = json.loads(deps.read_watcher_state_text())
-        existing_pid = deps.live_watcher_pid(existing, pid_alive=deps.pid_alive)
+        if deps.is_watcher_pid is not None:
+            existing_pid = deps.live_watcher_pid(
+                existing,
+                pid_alive=deps.pid_alive,
+                is_watcher_pid=deps.is_watcher_pid,
+            )
+        else:
+            existing_pid = deps.live_watcher_pid(existing, pid_alive=deps.pid_alive)
         if existing_pid:
             raise SystemExit(
                 f"another watcher is already running (pid={existing_pid}). "

@@ -159,6 +159,23 @@ def test_terminal_task_does_not_display_stale_eta():
     assert tui._fmt_eta(task, {}) == "-"
 
 
+def test_watcher_status_line_reports_down_when_pid_is_reused_by_other_process(monkeypatch, tmp_path):
+    state_file = tmp_path / ".watcher_state.json"
+    state_file.write_text(json.dumps({
+        "pid": os.getpid(),
+        "started_at": 1.0,
+        "last_progress_ts": 1.0,
+        "phase": "state:batch_completions",
+    }))
+    monkeypatch.setattr(tui.sch, "WATCHER_STATE", state_file, raising=False)
+    monkeypatch.setattr(tui, "pid_cmdline_is_watcher", lambda _pid: False)
+
+    msg = tui._watcher_status_line()
+
+    assert msg.startswith("WATCHER DOWN:")
+    assert str(os.getpid()) in msg
+
+
 def test_observed_process_rows_show_owner_and_all_gpus_without_inventing_eta():
     task = {
         "observed_only": True, "status": "running", "node": "node007",
@@ -276,6 +293,7 @@ def test_watcher_status_prefers_in_cycle_progress_over_old_heartbeat(monkeypatch
         "resource_log_interval": 300,
     }))
     monkeypatch.setattr(tui.sch, "WATCHER_STATE", watcher_state)
+    monkeypatch.setattr(tui, "pid_cmdline_is_watcher", lambda _pid: True)
     monkeypatch.setattr(tui.time, "time", lambda: 1000.0)
 
     assert tui._watcher_status_line() == ""

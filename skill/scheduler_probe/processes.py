@@ -12,6 +12,7 @@ from .memory import PROCESS_MEMORY_SCRIPT
 
 
 PROCESS_MARKER = "===SCHEDULEURM_PROCESSES==="
+DEFAULT_PROBE_UNKNOWN_WARN_S = 600
 
 # The HPC system interpreter is Python 2.7; GPU hosts also provide Python 3.
 PROCESS_SCRIPT = r'''
@@ -150,7 +151,10 @@ def _local_compute_process(proc: dict) -> bool:
     return True
 
 
-def external_display_tasks(state: dict, nodes: list, *, is_control_process, now=None) -> list:
+def external_display_tasks(
+    state: dict, nodes: list, *, is_control_process, now=None,
+    probe_unknown_warn_s: int = DEFAULT_PROBE_UNKNOWN_WARN_S,
+) -> list:
     """Make display-only rows; never insert observed processes into queue.json."""
     now = time.time() if now is None else now
     tracked, groups = {}, {}
@@ -218,7 +222,7 @@ def external_display_tasks(state: dict, nodes: list, *, is_control_process, now=
                 "current_ram_measurement": ram_measurement,
                 "current_pcpu": sum(proc["pcpu"] for proc in procs),
             }
-            if node.get("alive") is not True or now - sampled_at > 180:
-                task["probe_unknown_since"] = min(sampled_at, now - 180)
+            if node.get("alive") is not True or now - sampled_at >= probe_unknown_warn_s:
+                task["probe_unknown_since"] = min(sampled_at, now - probe_unknown_warn_s)
             observed.append(task)
     return observed

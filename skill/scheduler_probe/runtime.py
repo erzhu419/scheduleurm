@@ -4,6 +4,12 @@ from __future__ import annotations
 
 from typing import Any, Mapping
 
+from .all import WatchCapacityProbes
+from .running_wiring import build_slurm_lease_probe_deps as _build_slurm_lease_probe_deps
+from scheduler_slurm_lease.backend import (
+    probe_slurm_lease_nodes_batch as _probe_slurm_lease_nodes_batch_impl,
+)
+
 try:
     from algorithm.experiments.theorem_measurement_reservation import (
         fold_measurement_reservations_into_probe as _fold_measurement_reservations,
@@ -18,6 +24,7 @@ def _ns(namespace: Mapping[str, Any], name: str) -> Any:
 
 
 def build_probe_runtime_exports(namespace: dict[str, Any]) -> dict[str, Any]:
+    watch_capacity = WatchCapacityProbes()
     def _windows_host_extras_deps():
         return _ns(namespace, "_build_windows_host_extras_deps")(namespace)
 
@@ -55,6 +62,15 @@ def build_probe_runtime_exports(namespace: dict[str, Any]) -> dict[str, Any]:
             deps=_ns(namespace, "_sudo_cpu_batch_probe_deps")(),
         )
 
+    def _slurm_lease_probe_deps():
+        return _build_slurm_lease_probe_deps(namespace)
+
+    def _probe_slurm_lease_nodes_batch(names: list[str]) -> dict:
+        return _probe_slurm_lease_nodes_batch_impl(
+            names,
+            deps=_slurm_lease_probe_deps(),
+        )
+
     def probe_node(name):
         return _ns(namespace, "_probe_node_impl")(
             name,
@@ -67,9 +83,10 @@ def build_probe_runtime_exports(namespace: dict[str, Any]) -> dict[str, Any]:
     def _probe_all_deps():
         return _ns(namespace, "_build_probe_all_deps")(namespace)
 
-    def probe_all():
+    def probe_all(*, publish=None):
         nodes = _ns(namespace, "_probe_all_nodes_impl")(
             deps=_ns(namespace, "_probe_all_deps")(),
+            publish=publish,
         )
         _ns(namespace, "_save_node_probe_cache")({
             str(node.get("name")): node
@@ -77,6 +94,9 @@ def build_probe_runtime_exports(namespace: dict[str, Any]) -> dict[str, Any]:
             if node.get("name")
         })
         return nodes
+
+    def _start_watch_capacity_probes() -> bool:
+        return watch_capacity.start(_ns(namespace, "probe_all"), _ns(namespace, "notify"))
 
     def probe_all_cached(max_age_s: int = 30):
         cached = _ns(namespace, "_load_node_probe_cache")(max_age_s=max_age_s)
@@ -109,10 +129,14 @@ def build_probe_runtime_exports(namespace: dict[str, Any]) -> dict[str, Any]:
         "_parse_cpu_only_sudo_probe": _parse_cpu_only_sudo_probe,
         "_sudo_cpu_batch_probe_deps": _sudo_cpu_batch_probe_deps,
         "_probe_sudo_cpu_nodes_batch": _probe_sudo_cpu_nodes_batch,
+        "_slurm_lease_probe_deps": _slurm_lease_probe_deps,
+        "_probe_slurm_lease_nodes_batch": _probe_slurm_lease_nodes_batch,
         "probe_node": probe_node,
         "_probe_node_deps": _probe_node_deps,
         "_probe_all_deps": _probe_all_deps,
         "probe_all": probe_all,
+        "_start_watch_capacity_probes": _start_watch_capacity_probes,
+        "_watch_capacity_samples": watch_capacity.samples,
         "probe_all_cached": probe_all_cached,
         "_claim_probe_fold_deps": _claim_probe_fold_deps,
         "_fold_claims_into_probe": _fold_claims_into_probe,

@@ -197,6 +197,7 @@ def do_dispatch(
     target_task_ids: Optional[set] = None,
     defer_launches: bool = False,
     max_queued: Optional[int] = None,
+    artifact_probes=None,
     deps: DispatchLoopDeps,
 ) -> tuple[list, int]:
     """Place every fittable queued task. Mutates state and nodes in place."""
@@ -368,6 +369,7 @@ def do_dispatch(
             state=state,
             running_keys=running_keys,
             identity_index=identity_index,
+            artifact_probes=artifact_probes,
             deps=gate_deps,
         )
         events.extend(gate_result.events)

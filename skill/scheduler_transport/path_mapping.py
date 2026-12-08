@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import os
+import ntpath
+import posixpath
 import re
 import shlex
 from dataclasses import dataclass
@@ -67,9 +69,11 @@ def remote_path_for_node(
     if not root:
         return path
     text = str(path)
-    if not text.startswith("/"):
+    windows_source = bool(re.match(r"^[A-Za-z]:[\\/]", text) or text.startswith("\\\\"))
+    if not text.startswith("/") and not windows_source:
         return text
-    norm = os.path.normpath(text)
+    path_module = ntpath if windows_source else posixpath
+    norm = path_module.normpath(text)
     prefixes = list(info.get("remote_path_prefixes") or [])
     if not prefixes:
         prefixes = [
@@ -78,16 +82,16 @@ def remote_path_for_node(
         ]
     root = root.rstrip("/")
     for pref in prefixes:
-        pref = os.path.normpath(os.path.expanduser(str(pref)))
+        pref = path_module.normpath(os.path.expanduser(str(pref)))
         try:
-            if os.path.commonpath([norm, pref]) != pref:
+            if path_module.normcase(path_module.commonpath([norm, pref])) != path_module.normcase(pref):
                 continue
         except Exception:
             continue
-        rel = os.path.relpath(norm, pref)
+        rel = path_module.relpath(norm, pref)
         if not rel or rel == ".":
             return root
-        parts = rel.split(os.sep)
+        parts = rel.split(path_module.sep)
         if parts[0] == "..":
             continue
         return root + "/" + "/".join(parts)
@@ -108,8 +112,20 @@ def rewrite_command_paths_for_node(
     if not info.get("remote_workspace_root"):
         return cmd
     out = str(cmd)
+    # Rewrite a Windows path as one argument so its suffix also uses Linux
+    # separators. Preserve unrelated shell escapes and quoted arguments.
+    windows_arguments = re.compile(
+        r'''(["'])([A-Za-z]:[\\/][^"']*)\1|([A-Za-z]:[\\/][^\s"';&|<>]+)'''
+    )
+    def map_windows_argument(match):
+        quote = match.group(1) or ""
+        path = match.group(2) or match.group(3)
+        return quote + remote_path_mapper(node, path) + quote
+    out = windows_arguments.sub(map_windows_argument, out)
     for pref in (info.get("remote_path_prefixes") or []):
-        pref = os.path.normpath(os.path.expanduser(str(pref)))
+        pref = os.path.expanduser(str(pref))
+        if re.match(r"^[A-Za-z]:[\\/]", pref):
+            continue
         mapped = remote_path_mapper(node, pref)
         if mapped and mapped != pref:
             out = out.replace(pref, mapped)

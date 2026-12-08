@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Callable
 
 
@@ -36,14 +37,51 @@ def initial_watcher_state(
     }
 
 
-def live_watcher_pid(existing_state: Any, *, pid_alive: Callable[[Any], bool]) -> Any | None:
-    """Return the pid from watcher state when that process is still alive."""
+def pid_cmdline_is_watcher(pid: Any, *, proc_root: Path = Path("/proc")) -> bool | None:
+    """Return whether /proc/<pid>/cmdline belongs to a scheduleurm watcher, or None if unavailable."""
+    try:
+        pid_int = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid_int <= 0:
+        return False
+    if not proc_root.is_dir():
+        return None
+    cmdline_path = proc_root / str(pid_int) / "cmdline"
+    try:
+        raw = cmdline_path.read_bytes()
+    except (FileNotFoundError, PermissionError):
+        return False
+    except OSError:
+        return None
+    parts = [part.decode("utf-8", "replace") for part in raw.split(b"\x00") if part]
+    if not parts:
+        return False
+    has_scheduler = any(
+        part.rsplit("/", 1)[-1].rsplit("\\", 1)[-1] in ("scheduler.py", "scheduleurm", "scheduleurm.exe", "run.py")
+        or (idx > 0 and parts[idx - 1] == "-m" and part in ("scheduler", "skill.scheduler", "scheduleurm"))
+        for idx, part in enumerate(parts)
+    )
+    return has_scheduler and "watch" in parts
+
+
+def live_watcher_pid(
+    existing_state: Any,
+    *,
+    pid_alive: Callable[[Any], bool],
+    is_watcher_pid: Callable[[Any], bool | None] | None = None,
+) -> Any | None:
+    """Return the pid from watcher state when that watcher process is still alive."""
     if not isinstance(existing_state, dict):
         return None
     pid = existing_state.get("pid")
     if not pid:
         return None
-    return pid if pid_alive(pid) else None
+    if not pid_alive(pid):
+        return None
+    if is_watcher_pid is not None and is_watcher_pid(pid) is False:
+        return None
+    return pid
 
 
 def plan_watcher_tick(

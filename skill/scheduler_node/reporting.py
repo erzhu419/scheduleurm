@@ -158,7 +158,10 @@ def format_node_claim_summary(node: dict, *, deps: NodeReportingDeps) -> str:
     if other:
         owners = ",".join(sorted({str(claim.get("owner") or "?") for claim in other})[:3])
         parts.append(f"other_schedulers={len(other)} owner={owners}")
-    return ("  claims(" + ", ".join(parts) + ")") if parts else ""
+    info = deps.node_configs.get(node.get("name"), {})
+    native_local = node.get("name") == "local" and info.get("host") is None
+    note = "  [dispatch disabled: Windows node]" if str(info.get("os") or node.get("os") or "").lower() == "windows" and not native_local else ""
+    return (("  claims(" + ", ".join(parts) + ")") if parts else "") + note
 
 
 def format_claim_intent_hint_for_task(

@@ -60,8 +60,11 @@ def cpu_planning_cores_for_node(
         node_info=node_info,
         default_cpu_cores=default_cpu_cores,
     )
-    if str((node_info or {}).get("os") or (node_state or {}).get("os") or "").lower() == "windows":
+    is_windows = str((node_info or {}).get("os") or (node_state or {}).get("os") or "").lower() == "windows"
+    native_local = is_windows and node == "local" and (node_info or {}).get("host") is None
+    if is_windows and not native_local:
         return 0, total
+    reserved = max(0, int((node_info or {}).get("reserved_cpu_cores") or 0)) if native_local else 0
     if isinstance(node_state, dict):
         if node_state.get("alive") is False:
             return 0, total
@@ -71,10 +74,10 @@ def cpu_planning_cores_for_node(
                 probe_total = int(node_state.get("total_cpu") or total)
                 if probe_total > total:
                     free = max(0, free - (probe_total - total))
-                return min(total, free), total
+                return max(0, min(total, free) - reserved), total
             except Exception:
                 return 0, total
-    return total, total
+    return max(0, total - reserved), total
 
 
 def cpu_max_workers_per_process(

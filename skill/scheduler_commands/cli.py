@@ -313,6 +313,7 @@ def _add_dispatch_watch_parsers(sub, deps: SchedulerCliDeps) -> None:
     parser.add_argument("--interval", type=int, default=60, help="Probe + dispatch every N seconds (default 60)")
     parser.add_argument("--heartbeat", type=int, default=3600, help="Push a state-snapshot heartbeat every N seconds (default 3600 = 1h)")
     parser.add_argument("--resource-log-interval", dest="resource_log_interval", type=int, default=deps.resource_log_interval_s, help=f"Write detailed node CPU/RAM attribution to watcher.log every N seconds (default {deps.resource_log_interval_s})")
+    parser.add_argument("--cpu-shadow-dir", help="Write a local shadow of SSH CPU commitments for node001–node006")
     parser.add_argument("--algorithm", default="", help="Placement algorithm policy (default/env: legacy). Examples: legacy, sweetspot_v1")
     parser.add_argument("--hard-rule-mode", default="", help="Experiment hard-rule override mode from algorithm.hard_rules, e.g. clean_bench")
     parser.add_argument("--ignore-dispatch-intent", action="store_true", help="Do not skip watch iterations during an active bulk dispatch intent.")
@@ -394,7 +395,7 @@ def _add_task_inspection_parsers(sub, deps: SchedulerCliDeps) -> None:
     parser.add_argument("--lock-timeout", type=float, default=None, help="Seconds to wait for the scheduler state lock before failing.")
     parser.set_defaults(func=deps.cmd_why)
 
-    sub.add_parser("tui", help="Interactive TUI: sortable + filterable + auto-refresh task table").set_defaults(func=deps.cmd_tui)
+    sub.add_parser("tui", aliases=["tui-top"], help="Interactive TUI: sortable + filterable + auto-refresh task table").set_defaults(func=deps.cmd_tui)
 
 
 def _add_mutation_parsers(sub, deps: SchedulerCliDeps) -> None:

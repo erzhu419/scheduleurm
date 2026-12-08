@@ -68,6 +68,7 @@ def main():
             else:
                 assert "submit" in result.stdout and "watch" in result.stdout, result.stdout
         code = """
+import os
 from pathlib import Path
 import sys
 root = Path(sys.argv[1])
@@ -81,6 +82,11 @@ for name in available_policies():
     assert load_placement_policy(name) is not None, name
 from simulation.defaults import build_default_cache
 assert build_default_cache().snapshot()['records']
+from scheduler_slurm_lease import SlurmLeaseBackend, node_uses_slurm_lease, probe_slurm_lease_nodes_batch
+assert callable(probe_slurm_lease_nodes_batch) and SlurmLeaseBackend is not None
+from scheduler_file_lock import LOCK_EX, LOCK_UN, flock
+from scheduler_state.processes import pid_alive
+assert pid_alive(os.getpid())
 import tui
 assert callable(tui.main)
 """

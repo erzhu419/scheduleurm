@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import sys
 
 
 NODE_NAME_ALIASES = {
@@ -96,23 +97,25 @@ def load_nodes(*, environ=None, home=None) -> dict:
     path = Path(explicit).expanduser() if explicit else home_path / ".claude" / "scheduler" / "nodes.json"
     if explicit or path.exists():
         nodes = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(nodes, dict) or not nodes or any(
+        if not isinstance(nodes, dict) or any(
             not name or not isinstance(config, dict) for name, config in nodes.items()
         ):
-            raise ValueError(f"{path}: expected a non-empty object mapping node names to configurations")
+            raise ValueError(f"{path}: expected an object mapping node names to configurations")
         return nodes
-    return {
-        "local": {
-            "host": None,
-            "cpu_cores": 1,
-            "reserved_cpu_cores": 0,
-            "ram_mb": 0,
-            "ram_headroom_frac": 0.1,
-            "max_concurrent_running": 1,
-            "max_tasks_per_gpu": 1,
-            "capabilities": ["cpu", "cuda", "torch_cuda", "jax_cuda"],
-        }
+    local_default = {
+        "host": None,
+        "cpu_cores": 1,
+        "reserved_cpu_cores": 0,
+        "ram_mb": 0,
+        "ram_headroom_frac": 0.1,
+        "max_concurrent_running": 1,
+        "max_tasks_per_gpu": 1,
+        "capabilities": ["cpu"] if os.name == "nt" else ["cpu", "cuda", "torch_cuda", "jax_cuda"],
     }
+    if os.name == "nt":
+        local_default["os"] = "windows"
+        local_default["windows_python"] = sys.executable
+    return {"local": local_default}
 
 
 NODES = load_nodes()

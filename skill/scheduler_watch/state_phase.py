@@ -66,6 +66,7 @@ def run_watch_state_phase(
     record_phase: Callable[..., Any],
     deps: WatchStatePhaseDeps,
     defer_eta_refresh: bool = False,
+    artifact_probes=None,
 ) -> WatchStatePhaseResult:
     """Run the watcher state mutation phase while the caller holds state_lock."""
     recovered_queued_live_count = 0
@@ -183,6 +184,7 @@ def run_watch_state_phase(
         state,
         nodes,
         defer_launches=defer_launches,
+        artifact_probes=artifact_probes,
         max_queued=(
             deps.watch_dispatch_max_queued_per_cycle
             if deps.watch_dispatch_max_queued_per_cycle > 0

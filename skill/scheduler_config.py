@@ -21,7 +21,7 @@ def _env_float(environ: dict, key: str, default: str) -> float:
 def build_scheduler_config_exports(*, environ=None, home=None) -> dict:
     env = os.environ if environ is None else environ
     home_path = Path.home() if home is None else Path(home)
-    state_dir = home_path / ".claude" / "scheduler"
+    state_dir = Path(env.get("SCHEDULEURM_STATE_DIR") or home_path / ".claude" / "scheduler").expanduser()
     defer_launch_outside_lock = _env_bool(env, "SCHEDULEURM_DEFER_LAUNCH_OUTSIDE_LOCK", "1")
     migration_min_task_eta_s = _env_int(env, "SCHEDULEURM_MIGRATION_MIN_TASK_ETA_S", "300")
     result_sync_timeout_s = _env_int(env, "SCHEDULEURM_RESULT_SYNC_TIMEOUT_S", "1800")

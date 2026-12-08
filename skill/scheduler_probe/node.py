@@ -8,6 +8,7 @@ except ModuleNotFoundError:
     from ..scheduler_transport.budget import TransportBusy, control_transport
 
 from dataclasses import dataclass
+import time
 from typing import Any, Callable
 
 from .processes import parse_process_snapshot, process_probe_command
@@ -23,6 +24,7 @@ class ProbeNodeDeps:
     run_on: Callable[..., tuple]
     probe_windows_host_extras: Callable[[], dict | None]
     sleep: Callable[[float], Any]
+    probe_slurm_lease_batch: Callable[[list[str]], dict] | None = None
 
 
 def _nvidia_smi_path(name: str, info: dict, deps: ProbeNodeDeps) -> str:
@@ -199,11 +201,16 @@ def probe_node(name: str, *, deps: ProbeNodeDeps) -> dict:
     if deps.node_is_windows(name):
         return deps.probe_windows_node(name)
     info = deps.node_configs.get(name, {})
+    if info.get("slurm_lease") and deps.probe_slurm_lease_batch is not None:
+        batch = deps.probe_slurm_lease_batch([name]) or {}
+        if name in batch:
+            return batch[name]
     cmd = _probe_command(_nvidia_smi_path(name, info, deps))
     probe_attempts = int(info.get("probe_attempts") or (4 if info.get("sudo_ssh_host") else 1))
     last_error = ""
     out = ""
     for attempt in range(max(1, probe_attempts)):
+        probe_started_at = time.time()
         try:
             rc, out, err = deps.run_on(name, cmd, timeout=15, check=False)
             if rc == 0:
@@ -219,4 +226,8 @@ def probe_node(name: str, *, deps: ProbeNodeDeps) -> dict:
             deps.sleep(0.4 * (attempt + 1))
     else:
         return {"name": name, "alive": False, "error": f"ssh/cmd failed: {last_error}"}
-    return parse_probe_output(name, info, out, deps=deps)
+    result = parse_probe_output(name, info, out, deps=deps)
+    # The probe starts reading CPU data after this time. Use the scheduler's
+    # clock so a remote clock skew cannot extend the sample's validity.
+    result["cpu_probe_started_at"] = probe_started_at
+    return result

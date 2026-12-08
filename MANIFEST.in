@@ -1,7 +1,8 @@
 include LICENSE pyproject.toml setup.py README.md
-recursive-include packaging *.py *.md
-include scripts/release_smoke.py
+recursive-include packaging *.py *.md *.cmd *.ps1 *.json
+include scripts/release_smoke.py scripts/build_windows_bundle.py scripts/windows_bundle_smoke.py
 include docs/CONFIGURATION.md docs/nodes.example.json
 prune skill/tests
 prune skill/cf_h2o
+prune dist-win
 global-exclude __pycache__ *.pyc *.pyo *.log *.local.json

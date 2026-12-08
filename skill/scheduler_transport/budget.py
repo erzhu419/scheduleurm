@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
-import fcntl
+try:
+    from scheduler_file_lock import LOCK_EX, LOCK_NB, LOCK_UN, flock
+except ModuleNotFoundError:
+    from ..scheduler_file_lock import LOCK_EX, LOCK_NB, LOCK_UN, flock
 import json
 import os
 import re
@@ -137,7 +140,7 @@ def _open_slot(root: Path, route: str, lane: str, indices):
         path = root / f"{route}.{lane}.{index}.lock"
         handle = path.open("a+")
         try:
-            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            flock(handle, LOCK_EX | LOCK_NB)
         except BlockingIOError:
             handle.close()
             continue
@@ -147,7 +150,7 @@ def _open_slot(root: Path, route: str, lane: str, indices):
 
 def _release(handles):
     for handle in reversed(handles):
-        fcntl.flock(handle, fcntl.LOCK_UN)
+        flock(handle, LOCK_UN)
         handle.close()
 
 
@@ -162,11 +165,11 @@ def transport_load(root: Path, route: str) -> int:
             continue
         with path.open("a+") as handle:
             try:
-                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                flock(handle, LOCK_EX | LOCK_NB)
             except BlockingIOError:
                 busy += 1
             else:
-                fcntl.flock(handle, fcntl.LOCK_UN)
+                flock(handle, LOCK_UN)
     return busy
 
 

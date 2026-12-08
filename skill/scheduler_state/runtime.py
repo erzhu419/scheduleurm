@@ -39,6 +39,10 @@ from scheduler_state.io import (
     save_scheduler_state as _save_scheduler_state_impl,
     state_counts as _state_counts_impl,
 )
+try:
+    from scheduler_state.processes import pid_alive
+except ModuleNotFoundError:
+    from .processes import pid_alive
 
 
 def _ns(namespace: Mapping[str, Any], name: str) -> Any:
@@ -46,21 +50,7 @@ def _ns(namespace: Mapping[str, Any], name: str) -> Any:
 
 
 def _pid_alive_local(pid) -> bool:
-    try:
-        pid = int(pid)
-    except Exception:
-        return False
-    if pid <= 0:
-        return False
-    try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except Exception:
-        return False
+    return pid_alive(pid)
 
 
 def build_state_runtime_exports(namespace: Mapping[str, Any]) -> dict[str, Any]:

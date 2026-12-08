@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 import json
+from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any, Callable
+
+try:
+    from scheduler_resource.cpu_shadow import publish_cpu_shadow
+except ModuleNotFoundError:
+    from ..scheduler_resource.cpu_shadow import publish_cpu_shadow
 
 
 @dataclass(frozen=True)
 class WatchIterationDeps:
     watch_respects_dispatch_intent: bool
-    auto_adopt_interval_s: float
     defer_launch_outside_lock: bool
     archive_age_days: float
     resource_log_interval_s: float
@@ -24,10 +29,14 @@ class WatchIterationDeps:
     preload_docker_images_outside_lock: Callable[[], Any]
     stage_migration_candidates_outside_lock: Callable[..., Any]
     stage_launch_candidates_outside_lock: Callable[[], Any]
-    probe_all: Callable[[], list]
-    collect_external_task_probe_data: Callable[..., dict]
-    running_probe_snapshot_outside_lock: Callable[[str], tuple]
-    terminal_diagnostics_snapshot_outside_lock: Callable[[Any, Any, str], Any]
+    start_watch_capacity_probes: Callable[[], bool]
+    watch_capacity_samples: Callable[..., list]
+    request_watch_staging: Callable[..., bool]
+    poll_watch_auto_adopt: Callable[[list], dict | None]
+    start_watch_running_probes: Callable[[], bool]
+    take_watch_running_probes: Callable[[dict], tuple]
+    start_watch_artifact_probes: Callable[[], Any]
+    watch_artifact_probe_snapshot: Callable[[], Any]
     eta_refresh_due: Callable[[dict], bool]
     start_eta_refresh_background: Callable[[], bool]
     watch_phase_recorder_factory: Callable[[float], Any]
@@ -48,8 +57,6 @@ class WatchIterationDeps:
     plan_watcher_tick: Callable[..., Any]
     resource_accounting_payload: Callable[[dict, list], dict]
     build_heartbeat_payload: Callable[[dict, list], dict]
-    get_last_auto_adopt_at: Callable[[], float]
-    set_last_auto_adopt_at: Callable[[float], Any]
     now: Callable[[], float]
     getpid: Callable[[], int]
     prefetch_resume_scans_outside_lock: Callable[..., Any] | None = None
@@ -57,9 +64,6 @@ class WatchIterationDeps:
     end_history_batch: Callable[[], Any] = lambda: None
     flush_pending_history_updates: Callable[[], dict] = lambda: {}
     refresh_escalations_outside_lock: Callable[[], Any] = lambda: None
-    probe_all_cached: Callable[..., list] | None = None
-    watch_probe_cache_max_age_s: int = 30
-    watch_pre_dispatch_probe_max_age_s: int = 10
     stage_launch_candidates_background: Callable[[], Any] | None = None
     record_eta_analysis_tasks: Callable[..., Any] = lambda *_args, **_kwargs: {}
 
@@ -107,20 +111,6 @@ def _skip_for_dispatch_intent(args, deps: WatchIterationDeps, *, phase: str) -> 
     return True
 
 
-def _start_early_eta_refresh(deps: WatchIterationDeps) -> bool:
-    """Refresh settled running work while slow node probes run in parallel."""
-    state = deps.load_state_shared_snapshot("watch:eta-preflight-snapshot")
-    tasks = state.get("tasks", [])
-    if not any(task.get("status") == "running" for task in tasks):
-        return False
-    if any(task.get("status") in ("queued", "launching") for task in tasks):
-        return False
-    return bool(
-        deps.eta_refresh_due(state)
-        and deps.start_eta_refresh_background()
-    )
-
-
 def _recover_launching_before_watch(deps: WatchIterationDeps) -> int:
     try:
         return deps.recover_stale_launching_tasks_outside_lock(
@@ -135,7 +125,7 @@ def _run_outside_lock_preflight(
     deps: WatchIterationDeps,
     *,
     record_phase: Callable[..., Any] = lambda *_args, **_kwargs: None,
-) -> tuple[int, list]:
+) -> int:
     phase_t0 = deps.now()
     recovered_launching_count = _recover_launching_before_watch(deps)
     record_phase("recover_launching_outer", phase_t0, recovered=recovered_launching_count)
@@ -149,17 +139,7 @@ def _run_outside_lock_preflight(
         except Exception as exc:
             _notify_outer_error(deps, event_type, exc)
         record_phase(event_type.removesuffix("_error_outer"), phase_t0)
-    phase_t0 = deps.now()
-    try:
-        if deps.probe_all_cached is not None:
-            nodes = deps.probe_all_cached(max_age_s=deps.watch_probe_cache_max_age_s)
-        else:
-            nodes = deps.probe_all()
-    except Exception as exc:
-        _notify_outer_error(deps, "probe_all_error_outer", exc)
-        nodes = []
-    record_phase("probe_all", phase_t0, nodes=len(nodes))
-    return recovered_launching_count, nodes
+    return recovered_launching_count
 
 
 def _run_outside_lock_staging(
@@ -194,48 +174,6 @@ def _run_outside_lock_staging(
     record_phase("migration_staging", phase_t0)
 
 
-def _auto_adopt_probe_plan(
-    deps: WatchIterationDeps,
-    nodes: list,
-) -> tuple[bool, dict | None]:
-    should_auto_adopt = (
-        deps.auto_adopt_interval_s <= 0
-        or deps.now() - deps.get_last_auto_adopt_at() >= deps.auto_adopt_interval_s
-    )
-    if not should_auto_adopt:
-        return False, None
-    try:
-        alive_node_names = {
-            str(node.get("name"))
-            for node in nodes
-            if node.get("name") and node.get("alive") is True
-        }
-        return True, deps.collect_external_task_probe_data(
-            eligible_node_names=alive_node_names
-        )
-    except Exception as exc:
-        _notify_outer_error(deps, "auto_adopt_probe_error_outer", exc)
-        deps.set_last_auto_adopt_at(deps.now())
-        return False, None
-
-
-def _node_snapshot_requires_predispatch_refresh(nodes: list) -> bool:
-    """Refresh only cache-derived snapshots; never repeat a live probe in one tick."""
-    if not nodes:
-        return True
-    return any(
-        str((node or {}).get("probe_fallback") or "") == "stale_node_probe_cache"
-        for node in nodes
-    )
-
-
-def _has_pending_dispatch_work(state: dict) -> bool:
-    return any(
-        task.get("status") == "queued"
-        for task in state.get("tasks", [])
-    )
-
-
 def _run_state_phase(
     args,
     nodes: list,
@@ -252,64 +190,6 @@ def _run_state_phase(
         _touch_watcher_progress(deps, f"state:{name}")
         return result
 
-    _touch_watcher_progress(deps, "running_task_probe")
-    phase_t0 = deps.now()
-    running_probe_results, running_probe_ids = deps.running_probe_snapshot_outside_lock(
-        "watch:running-probe")
-    record_phase(
-        "running_probe_snapshot",
-        phase_t0,
-        probed=len(running_probe_results or {}),
-    )
-    _touch_watcher_progress(deps, "terminal_diagnostics")
-    phase_t0 = deps.now()
-    terminal_diagnostics = deps.terminal_diagnostics_snapshot_outside_lock(
-        running_probe_results,
-        running_probe_ids,
-        "watch:terminal-diagnostics",
-    )
-    record_phase(
-        "terminal_diagnostics_snapshot",
-        phase_t0,
-        diagnosed=len(terminal_diagnostics or {}),
-    )
-    # A cache-derived beginning-of-cycle snapshot may have crossed the tighter
-    # dispatch freshness threshold while terminal checks ran. A live snapshot
-    # must never trigger another full probe in the same tick: slow diagnostics
-    # previously caused two consecutive multi-node SSH sweeps.
-    needs_predispatch_refresh = False
-    if (
-        deps.probe_all_cached is not None
-        and _node_snapshot_requires_predispatch_refresh(nodes)
-    ):
-        try:
-            pending_state = deps.load_state_shared_snapshot(
-                "watch:pre-dispatch-pending-snapshot"
-            )
-            needs_predispatch_refresh = _has_pending_dispatch_work(pending_state)
-        except Exception as exc:
-            # If the cheap queue snapshot fails, retain the conservative live
-            # probe rather than dispatch from an old resource snapshot.
-            needs_predispatch_refresh = True
-            _notify_outer_error(deps, "pre_dispatch_pending_snapshot_error", exc)
-    if needs_predispatch_refresh:
-        _touch_watcher_progress(deps, "pre_dispatch_probe")
-        phase_t0 = deps.now()
-        try:
-            refreshed_nodes = deps.probe_all_cached(
-                max_age_s=deps.watch_pre_dispatch_probe_max_age_s
-            )
-            if refreshed_nodes:
-                nodes[:] = refreshed_nodes
-        except Exception as exc:
-            _notify_outer_error(deps, "pre_dispatch_probe_error_outer", exc)
-        record_phase(
-            "pre_dispatch_probe",
-            phase_t0,
-            nodes=len(nodes),
-            max_age_s=deps.watch_pre_dispatch_probe_max_age_s,
-        )
-
     _touch_watcher_progress(deps, "state_update_and_dispatch_plan")
     main_t0 = deps.now()
     deps.begin_history_batch()
@@ -318,6 +198,11 @@ def _run_state_phase(
             phase_t0 = deps.now()
             state = deps.load_state()
             record_state_phase("load_state", phase_t0)
+            nodes[:] = deps.watch_capacity_samples(consume=True)
+            running_probe_results, running_probe_ids, terminal_diagnostics = (
+                deps.take_watch_running_probes(state)
+            )
+            artifact_probes = deps.watch_artifact_probe_snapshot()
             watch_state = deps.run_watch_state_phase(
                 state,
                 nodes,
@@ -333,6 +218,7 @@ def _run_state_phase(
                 record_phase=record_state_phase,
                 deps=deps.watch_state_phase_deps(),
                 defer_eta_refresh=True,
+                artifact_probes=artifact_probes,
             )
     finally:
         deps.end_history_batch()
@@ -463,48 +349,38 @@ def run_watch_iteration(args, *, deps: WatchIterationDeps) -> None:
         return
 
     _touch_watcher_progress(deps, "preflight")
+    deps.start_watch_capacity_probes()
+    deps.start_watch_running_probes()
+    deps.start_watch_artifact_probes()
     watch_phase_recorder = deps.watch_phase_recorder_factory(deps.watch_phase_warn_s)
-    phase_t0 = deps.now()
-    try:
-        eta_started_early = _start_early_eta_refresh(deps)
-    except Exception as exc:
-        eta_started_early = False
-        _notify_outer_error(deps, "eta_refresh_background_early_start_error", exc)
-    watch_phase_recorder.record(
-        "eta_refresh_background_early_start",
-        phase_t0,
-        started=eta_started_early,
-    )
-    recovered_launching_count, nodes = _run_outside_lock_preflight(
+    recovered_launching_count = _run_outside_lock_preflight(
         deps,
         record_phase=watch_phase_recorder.record,
     )
     if _skip_for_dispatch_intent(args, deps, phase="before_state_lock"):
         _touch_watcher_progress(deps, "dispatch_intent_wait")
         return
-    phase_t0 = deps.now()
-    should_auto_adopt, auto_adopt_probe_data = _auto_adopt_probe_plan(deps, nodes)
-    watch_phase_recorder.record(
-        "auto_adopt_probe",
-        phase_t0,
-        enabled=should_auto_adopt,
-        alive_nodes=sum(1 for node in nodes if node.get("alive") is True),
-    )
+    nodes = deps.watch_capacity_samples()
+    auto_adopt_probe_data = deps.poll_watch_auto_adopt(nodes)
     watch_state, state = _run_state_phase(
         args,
         nodes,
         recovered_launching_count,
-        should_auto_adopt,
+        auto_adopt_probe_data is not None,
         auto_adopt_probe_data,
         watch_phase_recorder,
         deps,
     )
+    shadow_dir = getattr(args, "cpu_shadow_dir", None)
+    if shadow_dir:
+        try:
+            publish_cpu_shadow(shadow_dir, state, nodes, now=deps.now())
+        except OSError as exc:
+            _notify_outer_error(deps, "cpu_shadow_publish_error", exc)
     try:
         deps.flush_pending_history_updates()
     except Exception as exc:
         _notify_outer_error(deps, "history_batch_flush_error_outer", exc)
-    if watch_state.auto_adopt_completed:
-        deps.set_last_auto_adopt_at(deps.now())
 
     _touch_watcher_progress(deps, "launching")
     events = watch_state.events
@@ -522,30 +398,24 @@ def run_watch_iteration(args, *, deps: WatchIterationDeps) -> None:
 
     _touch_watcher_progress(deps, "eta_refresh_background")
     phase_t0 = deps.now()
-    eta_started = eta_started_early
-    if not eta_started:
-        try:
-            eta_started = bool(
-                any(task.get("status") == "running" for task in state.get("tasks", []))
-                and deps.eta_refresh_due(state)
-                and deps.start_eta_refresh_background()
-            )
-        except Exception as exc:
-            eta_started = False
-            _notify_outer_error(deps, "eta_refresh_background_start_error", exc)
+    try:
+        eta_started = bool(
+            any(task.get("status") == "running" for task in state.get("tasks", []))
+            and deps.eta_refresh_due(state)
+            and deps.start_eta_refresh_background()
+        )
+    except Exception as exc:
+        eta_started = False
+        _notify_outer_error(deps, "eta_refresh_background_start_error", exc)
     watch_phase_recorder.record(
         "eta_refresh_background_start",
         phase_t0,
         started=eta_started,
-        started_early=eta_started_early,
     )
 
     _touch_watcher_progress(deps, "staging")
-    _run_outside_lock_staging(
-        nodes,
-        deps,
-        record_phase=watch_phase_recorder.record,
-    )
+    staging_nodes = deepcopy(nodes)
+    deps.request_watch_staging(lambda: _run_outside_lock_staging(staging_nodes, deps))
 
     _touch_watcher_progress(deps, "notifications_and_sync")
     _notify_watch_outputs(

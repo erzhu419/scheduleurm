@@ -258,7 +258,35 @@ def _node_tail_summary(n):
     slot_free = n.get("cpu_slot_free", n.get("free_cpu"))
     guard_free = n.get("cpu_hard_free")
     startup_reserved = n.get("cpu_hard_reserved")
-    if observed_free is not None:
+    lease_s = ""
+    if n.get("os") == "windows" and "windows_host_cpu_pct" in n:
+        pct = n.get("windows_host_cpu_pct")
+        load_s = f"host_cpu={pct}%" if pct is not None else "host_cpu=?"
+        cpu_s = f"queue_free={n.get('free_cpu','?')}/{total_cpu}"
+    elif n.get("slurm_lease_active"):
+        # free_cpu counts lease slots subject to a shared QoS limit. Slurm's
+        # idle count is instead the unallocated logical CPUs on this host.
+        idle = _int_or_default(n.get("slurm_idle_cpus"))
+        total = _int_or_default(n.get("slurm_total_cpus"))
+        cpu_s = f"Slurm idle={idle}/{total} logical CPUs" if 0 <= idle <= total and total > 0 else "Slurm idle=?"
+        gpu_tot = _int_or_default(n.get("slurm_total_gpus"), 0)
+        if gpu_tot > 0:
+            gpu_idle = _int_or_default(n.get("slurm_idle_gpus"), 0)
+            cpu_s += f"  gpu={gpu_idle}/{gpu_tot}"
+        l_cnt = int(n.get("slurm_lease_count") or 0)
+        lease_s = f"lease={l_cnt}"
+        if l_cnt > 0:
+            l_used = int(n.get("slurm_lease_slots_used") or 0)
+            l_tot = int(n.get("slurm_lease_slots_total") or 0)
+            lease_s += f"({l_used}/{l_tot})"
+        qos = str(n.get("slurm_qos") or "")
+        q_max = int(n.get("slurm_qos_max_total_cpus") or 0)
+        if qos or q_max > 0:
+            lease_s += f"  qos={qos or '?'}"
+            if q_max > 0:
+                q_used = int(n.get("slurm_qos_cpus_used") or 0)
+                lease_s += f":{q_used}/{q_max}"
+    elif observed_free is not None:
         controls = []
         if slot_free is not None and slot_free != observed_free:
             controls.append(f"slot={slot_free}")
@@ -270,20 +298,6 @@ def _node_tail_summary(n):
         cpu_s = f"cpu={observed_free}/{total_cpu} live{control_s}"
     else:
         cpu_s = f"cpu={n.get('free_cpu','?')}/{total_cpu}"
-    lease_s = ""
-    if n.get("slurm_lease_active"):
-        l_cnt = int(n.get("slurm_lease_count") or 0)
-        l_used = int(n.get("slurm_lease_slots_used") or 0)
-        l_tot = int(n.get("slurm_lease_slots_total") or 0)
-        qos = str(n.get("slurm_qos") or "")
-        q_used = int(n.get("slurm_qos_cpus_used") or 0)
-        q_max = int(n.get("slurm_qos_max_total_cpus") or 0)
-        if l_cnt > 0:
-            lease_s = f"lease={l_cnt}({l_used}/{l_tot}c)"
-        elif q_max > 0:
-            lease_s = f"lease=0({qos}:{q_used}/{q_max}c)"
-        else:
-            lease_s = f"lease=0({qos or 'slurm'})"
     claim_s = sch._format_node_claim_summary(n)
     claim_s = claim_s.strip() if claim_s else ""
     return "  ".join(
@@ -313,11 +327,21 @@ def _node_summary_line(nodes):
             )
             continue
         tail = _node_tail_summary(n)
-        gpus = sorted(n.get("gpus") or [], key=lambda g: _int_or_default(g.get("idx"), 999))
+        gpus = sorted(n.get("gpus") or n.get("monitor_gpus") or [],
+                      key=lambda g: _int_or_default(g.get("idx"), 999))
+        monitor_only = bool(n.get("monitor_gpus") and not n.get("gpus"))
+        if monitor_only:
+            tail = f"GPU monitor only  {tail}"
         if not gpus:
-            lines.append(
-                f"{name:<{name_w}} {'cpu':<5} {'-':>13} {'-':>9} {'-':>5} {'-':>9}  {tail}".rstrip()
-            )
+            if n.get("gpu_probe_error"):
+                lines.append(f"{name:<{name_w}} {'GPU!':<5} {'GPU probe failed':<39}  {tail}".rstrip())
+            elif n.get("slurm_lease_active"):
+                # Use the empty GPU columns for Slurm details beside the quota panel.
+                lines.append(f"{name:<{name_w}} {'cpu':<5} {tail}")
+            else:
+                lines.append(
+                    f"{name:<{name_w}} {'cpu':<5} {'-':>13} {'-':>9} {'-':>5} {'-':>9}  {tail}".rstrip()
+                )
             continue
 
         for i, g in enumerate(gpus):
@@ -331,6 +355,10 @@ def _node_summary_line(nodes):
                 util = f"{_int_or_default(g.get('util_pct'), 0)}/{_int_or_default(cu, 0)}%"
             line_name = name if i == 0 else ""
             line_tail = tail if i == 0 else ""
+            if monitor_only and n.get("os") == "windows":
+                model = str(g.get("name") or "").strip().removeprefix("NVIDIA ")
+                if model:
+                    line_tail = f"{model} {line_tail.replace('  ', ' ')}".rstrip()
             gpu_label = f"GPU{g.get('idx', '?')}"
             used_total = f"{sch._format_mem_gb(used_mb)}/{sch._format_mem_gb(total_mb)}"
             lines.append(
@@ -822,7 +850,7 @@ class SchedulerTUI(App):
     .codex_row { height: 1; width: 100%; }
     .codex_row:hover { background: $boost; }
     .codex_row.selected { background: $primary-darken-2; }
-    #codex_footer { height: 1; width: 100%; color: $text-muted; }
+    #codex_footer { height: 2; width: 100%; color: $text-muted; }
     #filter_input { display: none; height: 3; }
     #filter_input.visible { display: block; }
     DataTable { height: 1fr; }
@@ -1319,6 +1347,15 @@ class SchedulerTUI(App):
         t.append(f"run:{run_cnt}", style=run_style)
         return t
 
+    @staticmethod
+    def _codex_running_summary(data: dict) -> str:
+        total = int(data.get("total_running", data.get("running")) or 0)
+        kinds = data.get("running_by_kind") or {}
+        turns = kinds.get("desktop_turn", 0)
+        children = kinds.get("desktop_child", 0)
+        other = kinds.get("other", total - turns - children)
+        return f"对话 {turns}  子代理 {children}  其他 {other}  合计 {total}"
+
     def _render_codex_panel(self):
         try:
             panel = self.query_one("#codex_panel", Vertical)
@@ -1364,12 +1401,15 @@ class SchedulerTUI(App):
             row = self._codex_row_widgets.get(alias)
             if row is not None:
                 row.update(self._format_codex_account_row(csnap, acct))
+                row.tooltip = self._codex_running_summary(acct)
                 row.set_class(bool(acct.get("is_manual_selected")), "selected")
 
         # Update footer summary
         total_run = int(csnap.get("total_running") or 0)
         override = csnap.get("manual_override") or {}
         footer = Text(no_wrap=True, overflow="ellipsis")
+        footer.append(self._codex_running_summary(csnap), style="bold yellow" if total_run else "dim")
+        footer.append("\n")
         if is_manual:
             trans = str(override.get("transition") or "next-gap")
             trans_lbl = "gap换档" if trans == "next-gap" else "静默换档"
@@ -1378,10 +1418,10 @@ class SchedulerTUI(App):
                 footer.append("·领券回自动", style="cyan")
         else:
             footer.append("自动规则", style="cyan")
-        footer.append(" · ", style="dim")
-        footer.append(f"跑中:{total_run}", style="bold yellow" if total_run > 0 else "dim")
         footer.append(" · 点击/g切档", style="dim")
-        self.query_one("#codex_footer", Static).update(footer)
+        footer_widget = self.query_one("#codex_footer", Static)
+        footer_widget.update(footer)
+        footer_widget.tooltip = "其他包括命令行任务、旧版路由和类型未知的在途任务"
 
         # Auto-refresh missing or stale (>3m) quota cache in background (rate-limited >=30s)
         if (

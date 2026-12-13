@@ -97,11 +97,13 @@ print(json.dumps(dict(sampled_at=sampled_at, processes=processes)))
 '''
 
 
-def process_probe_command(nvidia_smi: str = "nvidia-smi") -> str:
+def process_probe_command(nvidia_smi: str | None = "nvidia-smi") -> str:
+    # The combined resource probe selects a working binary on the remote host.
+    smi_arg = shlex.quote(nvidia_smi) if nvidia_smi is not None else '"$_sched_smi"'
     return (
         f"printf '\\n{PROCESS_MARKER}\\n'; "
         "_sched_python=$(command -v python3 || command -v python); "
-        f'"$_sched_python" -c {shlex.quote(PROCESS_SCRIPT)} {shlex.quote(nvidia_smi)}; '
+        f'"$_sched_python" -c {shlex.quote(PROCESS_SCRIPT)} {smi_arg}; '
         "true"
     )
 
@@ -186,7 +188,7 @@ def external_display_tasks(
                 continue
             if name == "local" and not _local_compute_process(proc):
                 continue
-            by_group.setdefault((proc["owner"], pgid), []).append(proc)
+            by_group.setdefault((proc.get("owner") or "unknown", pgid), []).append(proc)
         for (owner, pgid), procs in by_group.items():
             pids = [proc["pid"] for proc in procs]
             leader = min(procs, key=lambda proc: proc["pid"])
@@ -211,16 +213,24 @@ def external_display_tasks(
             ram = sum(proc.get("pss_kb", proc["rss_mb"] * 1024) for proc in procs) // 1024
             ram_measurement = "pss" if all("pss_kb" in proc for proc in procs) else "rss"
             elapsed = max(proc["elapsed_s"] for proc in procs)
+            pcpu = sum(proc["pcpu"] for proc in procs)
+            description = f"{leader.get('comm', '')} ({len(pids)} procs)"
+            if node.get("os") == "windows":
+                # A process at 100% occupies one logical CPU. Match host_cpu
+                # in the node summary while retaining the raw process sum.
+                logical = int(node.get("logical_cpu") or 0)
+                pct = f"{pcpu / logical:.1f}%" if logical > 0 else "?"
+                description = f"CPU {pct} {leader.get('comm') or 'unknown'} x{len(pids)}"
             task = {
                 "id": f"ext-{name}-{owner}-{pgid}", "status": "running", "node": name,
-                "project": project, "description": f"{leader.get('comm', '')} ({len(pids)} procs)",
+                "project": project, "description": description,
                 "cmd": command, "cwd": cwd, "remote_pids": pids, "process_group": pgid,
                 "origin": "external", "submitted_by": owner, "process_owner": owner,
                 "observed_only": True, "started_at": sampled_at - elapsed,
                 "gpu_idx": gpu_indices[0] if gpu_indices else None, "gpu_indices": gpu_indices,
                 "current_vram_mb": vram, "current_ram_mb": ram,
                 "current_ram_measurement": ram_measurement,
-                "current_pcpu": sum(proc["pcpu"] for proc in procs),
+                "current_pcpu": pcpu,
             }
             if node.get("alive") is not True or now - sampled_at >= probe_unknown_warn_s:
                 task["probe_unknown_since"] = min(sampled_at, now - probe_unknown_warn_s)

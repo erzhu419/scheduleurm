@@ -149,6 +149,72 @@ def test_node_summary_rounds_gpu_memory_percentage_like_status():
     assert " 4%" in summary
 
 
+def test_failed_gpu_probe_preserves_other_resources_and_distinguishes_cpu_only_hosts():
+    summary = tui._node_summary_line([
+        {"name": "node007", "alive": True, "gpus": [], "gpu_probe_error": "NVML failed",
+         "free_cpu": 30, "total_cpu": 32, "free_ram_mb": 1024},
+        {"name": "windows_a", "alive": True, "gpus": [], "host_cpu_load_pct": 37,
+         "free_cpu": 128, "total_cpu": 128},
+    ])
+    _, gpu, cpu = summary.splitlines()
+    assert gpu.split()[1] == "GPU!" and "GPU probe failed" in gpu
+    assert "cpu=30/32" in gpu and "ram_free=1.00GB" in gpu
+    assert cpu.split()[1] == "cpu" and "host_cpu=37%" in cpu
+
+
+def test_monitor_only_gpu_and_windows_cpu_load_are_visible_without_changing_capacity():
+    nodes = [
+        {"name": "node007", "alive": True, "gpus": [], "monitor_gpus": [
+            {"idx": 0, "used_mb": 1024, "total_mb": 11264, "free_mb": 9984, "util_pct": 25},
+            {"idx": 1, "used_mb": 0, "total_mb": 11264, "free_mb": 11008, "util_pct": 0},
+        ]},
+        {"name": "windows_b", "alive": True, "os": "windows", "free_cpu": 128,
+         "total_cpu": 128, "windows_host_cpu_pct": 50, "loadavg": 0.0},
+    ]
+    _, gpu, second, cpu = tui._node_summary_line(nodes).splitlines()
+    assert "GPU0" in gpu and "25%" in gpu and "GPU monitor only" in gpu
+    assert "GPU1" in second and "GPU monitor only" not in second
+    assert "queue_free=128/128" in cpu and "host_cpu=50%" in cpu and "load=0" not in cpu
+    assert nodes[0]["gpus"] == [] and nodes[1]["free_cpu"] == 128
+
+
+def test_windows_monitor_gpu_name_and_host_load_fit_beside_quota_panel():
+    gpu = {"idx": 0, "name": "NVIDIA T1000", "used_mb": 128, "total_mb": 4096,
+           "free_mb": 3968, "util_pct": 10}
+    windows = {"name": "windows_b", "alive": True, "os": "windows",
+               "free_cpu": 128, "total_cpu": 128, "windows_host_cpu_pct": 100,
+               "free_ram_mb": 486_400, "gpus": [], "monitor_gpus": [gpu]}
+    linux = {"name": "node007", "alive": True, "gpus": [], "monitor_gpus": [gpu]}
+    _, existing, line = tui._node_summary_line([windows, linux]).splitlines()
+    assert "GPU monitor only" in existing and "T1000" not in existing
+    assert "GPU0" in line and "T1000 GPU monitor only" in line and "10%" in line
+    assert "queue_free=128/128" in line and "host_cpu=100%" in line
+    assert "ram_free=475.0GB" in line and len(line.split(" [dispatch disabled:")[0]) <= 179 - 44 - 2
+    assert not windows["gpus"] and gpu["name"] == "NVIDIA T1000"
+
+
+@pytest.mark.parametrize("idle,leases", [(0, 0), (144, 2)])
+def test_slurm_idle_counts_are_distinct_from_lease_slots_and_shared_qos(idle, leases):
+    node = {
+        "name": "node001", "alive": True, "gpus": [],
+        "free_cpu": 48, "total_cpu": 96, "observed_free_cpu": 48,
+        "slurm_lease_active": True, "slurm_idle_cpus": idle, "slurm_total_cpus": 192,
+        "slurm_lease_count": leases, "slurm_lease_slots_used": leases * 6,
+        "slurm_lease_slots_total": leases * 8, "slurm_qos": "research",
+        "slurm_qos_cpus_used": 16, "slurm_qos_max_total_cpus": 48,
+        "loadavg": 100.0, "free_ram_mb": 133_632,
+    }
+    line = tui._node_summary_line([node]).splitlines()[1]
+    assert f"Slurm idle={idle}/192 logical CPUs" in line
+    assert "cpu=48/96" not in line and "live" not in line
+    assert ("lease=2(12/16)" if leases else "lease=0") in line
+    assert "qos=research:16/48" in line
+    assert "load=100.0" in line and "ram_free=130.5GB" in line
+    assert len(line + "  (snap 100s old)") <= 179 - 44 - 2
+    node.pop("slurm_idle_cpus")
+    assert "Slurm idle=?" in tui._node_tail_summary(node)
+
+
 def test_terminal_task_does_not_display_stale_eta():
     task = {
         "status": "cancelled",

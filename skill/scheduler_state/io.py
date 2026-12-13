@@ -2,14 +2,43 @@
 
 from __future__ import annotations
 
+import gc
 import json
 import os
 import time
 from pathlib import Path
 from typing import Callable, Optional
 
+from scheduler_tui_snapshot import active_path, active_state, queue_version
 
-def load_json(path: str | Path, default, *, now_fn: Callable[[], float] = time.time):
+
+def _decode_queue(text: str):
+    # JSON consists of acyclic containers. On large queues, repeatedly
+    # tracing each generation while the decoder builds them dominates reads.
+    if len(text) < 4 * 1024 * 1024 or not gc.isenabled():
+        return json.loads(text)
+    gc.disable()
+    try:
+        return json.loads(text)
+    finally:
+        gc.enable()
+
+
+def _encode_queue(state: dict) -> bytes:
+    # Keep the standard reader as the compatibility contract. The optional
+    # native encoder must retain Python's NaN/Infinity and arbitrary-size ints.
+    if len(state.get("tasks") or []) >= 500:
+        try:
+            from pydantic_core import to_json
+
+            return to_json(state, ensure_ascii=True, inf_nan_mode="constants")
+        except (ImportError, ValueError, TypeError, OverflowError):
+            pass  # Older installations and lone surrogates use stdlib JSON.
+    return json.dumps(state, separators=(",", ":")).encode("ascii")
+
+
+def load_json(path: str | Path, default, *, now_fn: Callable[[], float] = time.time,
+              decode: Callable = json.loads):
     """Load JSON, quarantine empty/corrupt files, and never hide parse errors."""
     p = Path(path)
     if not p.exists():
@@ -22,7 +51,7 @@ def load_json(path: str | Path, default, *, now_fn: Callable[[], float] = time.t
             pass
         return default
     try:
-        return json.loads(text)
+        return decode(text)
     except json.JSONDecodeError as exc:
         try:
             p.rename(p.with_suffix(p.suffix + f".corrupt-{int(now_fn())}"))
@@ -33,16 +62,23 @@ def load_json(path: str | Path, default, *, now_fn: Callable[[], float] = time.t
         ) from exc
 
 
-def atomic_write_json(path: str | Path, obj, *, indent: int | None = 2) -> None:
-    """Write JSON via tmp + fsync + replace so interrupted writes keep old or new state."""
+def _atomic_write_bytes(path: str | Path, data: bytes) -> os.stat_result:
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     tmp = p.with_suffix(p.suffix + ".tmp")
-    with open(tmp, "w") as f:
-        f.write(json.dumps(obj, indent=indent, separators=(",", ":") if indent is None else None))
+    with open(tmp, "wb") as f:
+        f.write(data)
         f.flush()
         os.fsync(f.fileno())
+        version = os.fstat(f.fileno())
     os.replace(tmp, p)
+    return version
+
+
+def atomic_write_json(path: str | Path, obj, *, indent: int | None = 2) -> None:
+    """Write JSON via tmp + fsync + replace so interrupted writes keep old or new state."""
+    text = json.dumps(obj, indent=indent, separators=(",", ":") if indent is None else None)
+    _atomic_write_bytes(path, text.encode("ascii"))
 
 
 def empty_queue_reset_allowed(
@@ -156,7 +192,8 @@ def load_scheduler_state(
         allow_env=allow_env,
         max_age_s=missing_guard_max_age_s,
     )
-    state = load_json(queue_file, {"tasks": [], "next_id": 1} if default is None else default)
+    state = load_json(queue_file, {"tasks": [], "next_id": 1} if default is None else default,
+                      decode=_decode_queue)
     if isinstance(state, dict) and canonicalize is not None:
         canonicalize(state)
     return state
@@ -183,4 +220,14 @@ def save_scheduler_state(
         min_tasks=empty_guard_min_tasks,
         min_active=empty_guard_min_active,
     )
-    atomic_write_json(queue_file, state, indent=None)
+    version = _atomic_write_bytes(queue_file, _encode_queue(state))
+    if version.st_size >= 4 * 1024 * 1024:
+        # Optional TUI view only. Its version belongs to the inode that was
+        # actually written, even if another writer has since replaced it.
+        try:
+            atomic_write_json(active_path(Path(queue_file)), {
+                "version": queue_version(version),
+                "state": active_state(state),
+            }, indent=None)
+        except (OSError, ValueError, TypeError, AttributeError):
+            pass

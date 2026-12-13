@@ -17,6 +17,8 @@ def build_watch_loop_runtime_exports(namespace: dict[str, Any]) -> dict[str, Any
     adopt_started_at = float("-inf")
     staging_lock = Lock()
     staging_worker = None
+    claim_lock = Lock()
+    claim_worker = None
     exports: dict[str, Any] = {
         "WATCHER_STATE": _ns(namespace, "STATE_DIR") / ".watcher_state.json",
     }
@@ -69,14 +71,29 @@ def build_watch_loop_runtime_exports(namespace: dict[str, Any]) -> dict[str, Any
     def _claim_tending_deps():
         return _ns(namespace, "_build_claim_tending_deps")(namespace)
 
-    def _tend_claims_for_watch() -> None:
+    def _renew_claims() -> None:
         try:
             with _ns(namespace, "state_lock")(shared=True, purpose="watch:claim-renew-snapshot"):
                 cur_state = _ns(namespace, "load_state")()
+            deps = _ns(namespace, "_claim_tending_deps")()
+            stale_ids = deps.stale_claim_task_ids
+
+            def still_stale(claims, **kwargs):
+                ids = stale_ids(claims, **kwargs)
+                if not ids:
+                    return []
+                # Enumeration can overlap the next dispatch. Never release a
+                # claim that has become active since the worker's snapshot.
+                with _ns(namespace, "state_lock")(shared=True, purpose="watch:claim-recheck"):
+                    active = {t["id"] for t in _ns(namespace, "load_state")().get("tasks", [])
+                              if t.get("status") in ("launching", "running")}
+                return [tid for tid in ids if tid not in active]
+
+            deps.stale_claim_task_ids = still_stale
             _ns(namespace, "_tend_scheduler_claims")(
                 cur_state.get("tasks", []),
                 _ns(namespace, "NODES"),
-                deps=_ns(namespace, "_claim_tending_deps")(),
+                deps=deps,
             )
         except Exception as exc:
             _ns(namespace, "notify")(
@@ -84,6 +101,14 @@ def build_watch_loop_runtime_exports(namespace: dict[str, Any]) -> dict[str, Any
                 {"error": str(exc)[:200]},
                 feishu_enabled=False,
             )
+
+    def _tend_claims_for_watch() -> None:
+        nonlocal claim_worker
+        with claim_lock:
+            if claim_worker is not None and claim_worker.is_alive():
+                return
+            claim_worker = Thread(target=_renew_claims, name="scheduleurm-claim-maintenance", daemon=True)
+            claim_worker.start()
 
     def cmd_watch(args):
         try:

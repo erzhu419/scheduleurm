@@ -88,6 +88,20 @@ def test_print_node_summary_includes_cpu_only_host_load_ram_and_claims():
     assert "DOWN (ssh)" in text
 
 
+def test_monitor_fallback_is_distinct_from_cpu_only_or_dispatchable_gpus():
+    printed = []
+    nodes = [
+        {"name": "node007", "alive": True, "gpus": [], "monitor_gpus": [
+            {"idx": 1, "used_mb": 50, "total_mb": 500, "free_mb": 450, "util_pct": 13},
+        ]},
+        {"name": "gpu2", "alive": True, "gpus": [], "gpu_probe_error": "NVML unavailable"},
+    ]
+    print_node_summary(nodes, deps=_deps(printed=printed))
+    assert "GPU1=50MB/500MB" in printed[1] and "(GPU monitor only)" in printed[1]
+    assert "GPU probe failed" in printed[2] and "CPU-only" not in printed[2]
+    assert not nodes[0]["gpus"]
+
+
 def test_claim_record_and_summaries_mark_other_scheduler_owners():
     node = {
         "active_claims": [

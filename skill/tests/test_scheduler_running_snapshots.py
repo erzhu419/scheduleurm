@@ -528,8 +528,6 @@ def test_eta_tail_outputs_by_node_preserves_bapr_stage_markers():
 
     assert out == {"node001": "ok"}
     request, = json.loads(base64.b64decode(shlex.split(captured["cmd"])[-1]))
-    assert "TRAIN SUBPROCESS:" in request["pattern"]
-    assert "Training complete! Total time:" in request["pattern"]
     assert request["id"] == "t1" and request["path"] == "/tmp/bapr.log"
     assert request["pattern"] == r"^(TRAIN SUBPROCESS:|Training complete! Total time:|PAIR .*COMPLETE:)"
     assert request["bytes"] == 65536

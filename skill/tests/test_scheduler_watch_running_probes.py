@@ -76,3 +76,53 @@ def test_auto_adopt_returns_without_waiting_for_process_scan(tmp_path):
             if worker.name == "scheduleurm-auto-adopt":
                 worker.join(3)
     assert poll(nodes) == {"completed": True}
+
+
+def test_lease_tasks_share_one_broker_probe_and_keep_per_node_diagnostics():
+    tasks = [{"id": name, "node": name, "status": "running", "lease_id": name + "_job"}
+             for name in ("node001", "node003", "node005")]
+    probes = WatchRunningProbes()
+    calls, nodes = [], []
+
+    def probe(snapshot):
+        calls.append([t["id"] for t in snapshot["tasks"]])
+        return {t["id"]: {"state": "alive"} for t in snapshot["tasks"]}
+
+    assert probes.start(
+        snapshot=lambda _: {"tasks": tasks}, due=lambda _: True, probe=probe,
+        diagnose=lambda *a, **kw: {},
+        notify=lambda event, data, **kwargs: nodes.append(data["node"]), max_workers=4,
+    )
+    probes._worker.join(3)
+    assert calls == [["node001", "node003", "node005"]]
+    assert sorted(nodes) == calls[0]
+    assert probes.take({"tasks": tasks})[1] == set(calls[0])
+
+
+def test_claim_cleanup_cannot_stall_dispatch_or_release_new_launch(tmp_path):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    entered, release, done = threading.Event(), threading.Event(), threading.Event()
+    state = {"tasks": []}
+    stale = []
+    calls = []
+
+    def maintain(tasks, nodes, *, deps):
+        calls.append(1)
+        entered.set()
+        assert release.wait(3)
+        stale.extend(deps.stale_claim_task_ids([]))
+        done.set()
+
+    runtime = build_watch_loop_runtime_exports({
+        "STATE_DIR": tmp_path, "NODES": {}, "load_state": lambda: state,
+        "state_lock": lambda **kw: nullcontext(), "_tend_scheduler_claims": maintain,
+        "_claim_tending_deps": lambda: SimpleNamespace(stale_claim_task_ids=lambda _: ["new", "old"]),
+        "notify": lambda *a, **kw: None,
+    })
+    runtime["_tend_claims_for_watch"]()
+    assert entered.wait(3)
+    runtime["_tend_claims_for_watch"]()
+    state["tasks"] = [{"id": "new", "status": "launching"}]
+    release.set()
+    assert done.wait(3) and stale == ["old"] and calls == [1]

@@ -146,3 +146,10 @@ def _validate_result_conflict(state: dict, args: Any, deps: SubmitTaskDeps) -> N
             "  Use a per-task subdirectory, or pass --allow-shared-result-dir if the "
             "layout is intentionally collision-free.",
         )
+    if state.get("result_sync_backlog"):
+        conflict = deps.pending_result_conflict(state, [submit_local_result_dir])
+        if conflict:
+            _refuse(
+                f"REFUSED: --local-result-dir destination reserved by unsynced task {conflict}: "
+                f"{submit_local_result_dir}. Use a per-task directory or --allow-shared-result-dir.",
+            )

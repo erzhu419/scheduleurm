@@ -284,8 +284,10 @@ def pick_placement(task, nodes, runtime: PlacementRuntime, extra_allowed_nodes=N
             fallback_penalty = 2 if cpu_fallback and not cpu_only else 0
             rt = runtime.candidate_runtime_seconds(task, n["name"], None)
             rt_unknown = 1 if rt <= 0 else 0
+            # Equal QoS ceilings can hide very different host loads.
+            lease_load = float(n.get("loadavg") or 0) / total_cpu if n.get("slurm_lease_active") else 0
             score = (fallback_penalty, post_cpu_pressure, cpu_labor_bonus,
-                     -score_free_cpu, staging_penalty, rt_unknown, rt, -n["free_ram_mb"])
+                     -score_free_cpu, staging_penalty, rt_unknown, rt, lease_load, -n["free_ram_mb"])
             out.append((score, n["name"], None))
         else:
             for g in n["gpus"]:

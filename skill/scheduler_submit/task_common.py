@@ -31,6 +31,7 @@ class SubmitTaskDeps:
     apply_test_log_runtime_profile: Callable[[dict, str], bool]
     seed_pending_eta_from_history: Callable[..., Any]
     now: Callable[[], float] = _time.time
+    pending_result_conflict: Callable[[dict, list], str | None] = lambda _state, _paths: None
 
 
 @dataclass(frozen=True)

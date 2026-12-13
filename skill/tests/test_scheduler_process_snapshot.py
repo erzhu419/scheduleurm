@@ -92,6 +92,36 @@ def test_display_rows_group_workers_without_mutating_queue_or_taking_ownership()
     assert not task.get("adopted")
 
 
+def test_windows_groups_report_host_cpu_and_filter_tracked_ancestors_per_node():
+    state = {"tasks": [{"id": "t1", "node": "windows_a", "status": "running",
+                        "remote_pids": [111], "process_group": 111}]}
+    workers = [
+        dict(_proc(pid, pgid=222), comm="solver.exe", pcpu=3200.0, ancestors=[111])
+        for pid in (222, 223)
+    ]
+    del workers[0]["owner"]
+    workers[1]["owner"] = ""
+    nodes = [
+        {"name": name, "os": "windows", "alive": True, "logical_cpu": logical,
+         "process_snapshot": {"received_at": 1000, "processes": workers}}
+        for name, logical in (("windows_a", 256), ("windows_b", 128))
+    ]
+    original = copy.deepcopy((state, nodes))
+    row, = external_display_tasks(state, nodes, is_control_process=lambda *_: False, now=1010)
+    assert row["id"] == "ext-windows_b-unknown-222"
+    assert row["process_owner"] == "unknown" and row["observed_only"]
+    assert row["remote_pids"] == [222, 223] and row["current_pcpu"] == 6400.0
+    assert row["description"] == "CPU 50.0% solver.exe x2"
+    assert (state, nodes) == original
+
+    first, second = external_display_tasks({}, nodes, is_control_process=lambda *_: False)
+    assert first["id"] != second["id"]
+    assert first["description"] == "CPU 25.0% solver.exe x2"
+    nodes[0].pop("logical_cpu")
+    first, = external_display_tasks({}, nodes[:1], is_control_process=lambda *_: False)
+    assert first["description"] == "CPU ? solver.exe x2"
+
+
 def test_display_memory_uses_pss_without_double_counting_forked_workers():
     procs = [_proc(), _proc(102)]
     for proc in procs:

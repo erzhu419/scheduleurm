@@ -11,7 +11,7 @@ queue and algorithms.
 ```bash
 python3 -m venv ~/.venvs/scheduleurm
 ~/.venvs/scheduleurm/bin/python -m pip install \
-  'scheduleurm[mcp,tui] @ https://github.com/erzhu419/scheduleurm/releases/download/v0.2.0/scheduleurm-0.2.0-py3-none-any.whl'
+  'scheduleurm[mcp,tui] @ https://github.com/erzhu419/scheduleurm/releases/download/v0.2.1/scheduleurm-0.2.1-py3-none-any.whl'
 ~/.venvs/scheduleurm/bin/scheduleurm --help
 ```
 
@@ -19,7 +19,7 @@ Omit `[mcp,tui]` for the standard-library-only CLI.
 
 ### Windows 10/11 x64 (Portable Bundle)
 
-Download `Scheduleurm-0.2.0-Windows-x64.zip` from
+Download `Scheduleurm-0.2.1-Windows-x64.zip` from
 [GitHub Releases](https://github.com/erzhu419/scheduleurm/releases), extract the
 entire archive, and run `install.cmd`. It bundles an isolated Python runtime
 with `textual`, `mcp`, and `pywin32`, installs to `%LOCALAPPDATA%\Scheduleurm`
@@ -34,10 +34,10 @@ in your own SSH config. See the
 [configuration guide](https://github.com/erzhu419/scheduleurm/blob/master/docs/CONFIGURATION.md)
 and [node example](https://github.com/erzhu419/scheduleurm/blob/master/docs/nodes.example.json).
 
-For Slurm-managed HPC compute nodes where direct SSH / shadow tasks are
-prohibited, set `"slurm_lease": true` on the node entry so Scheduleurm runs all
-tasks inside normal Slurm lease allocations (`sbatch`) coordinated through a
-shared NFS `slurm_lease_root`.
+For Slurm-managed HPC CPU and GPU compute nodes where direct SSH / shadow tasks
+are prohibited, set `"slurm_lease": true` (and `"slurm_lease_gpus_enabled": true`
+for GPU nodes) so Scheduleurm runs all tasks inside normal Slurm lease
+allocations (`sbatch`) coordinated through a shared NFS `slurm_lease_root`.
 
 ```bash
 ~/.venvs/scheduleurm/bin/scheduleurm status

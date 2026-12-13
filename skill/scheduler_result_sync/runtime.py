@@ -89,6 +89,7 @@ def build_result_sync_runtime_exports(namespace: dict[str, Any]) -> dict[str, An
                 now=_ns(namespace, "time").time,
                 getpid=_ns(namespace, "os").getpid,
                 pid_alive=_ns(namespace, "_pid_alive_local"),
+                archive_file=namespace.get("ARCHIVE_FILE"),
             ),
         )
 

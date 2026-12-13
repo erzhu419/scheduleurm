@@ -32,14 +32,16 @@ def apply_launch_result_to_task(
 ) -> bool:
     """Apply launch success/failure to a state task. Returns True on success."""
     if not ok:
-        if transport_waiting(msg):
+        capacity_wait = str(msg).startswith(("slurm_lease_capacity:", "slurm_lease_job_limit:"))
+        if capacity_wait or transport_waiting(msg):
             task["status"] = "queued"
             task["last_block_reason"] = str(msg)
             task["node"] = None
             task["gpu_idx"] = None
             task.pop("launching_started_at", None)
             task.pop("launch_token", None)
-            events.append({"type": "transport_waiting", "task_id": task["id"],
+            events.append({"type": "slurm_capacity_waiting" if capacity_wait else "transport_waiting",
+                           "task_id": task["id"],
                            "task": task, "reason": str(msg)})
             return False
         if isinstance(msg, str) and msg.startswith("CLAIM_RACE:"):

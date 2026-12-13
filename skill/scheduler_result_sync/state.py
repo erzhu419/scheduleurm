@@ -6,7 +6,10 @@ except ModuleNotFoundError:
     from ..scheduler_transport.budget import transport_waiting
 
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Callable, Optional
+
+from .backlog import pending_task, pending_tasks, result_destinations, store_records
 
 
 @dataclass(frozen=True)
@@ -26,6 +29,7 @@ class ResultSyncDeps:
     now: Callable[[], float]
     getpid: Callable[[], int] = lambda: 0
     pid_alive: Callable[[int], bool] = lambda _pid: False
+    archive_file: Optional[Path] = None
 
 
 def _notify(deps: ResultSyncDeps, event_type: str, payload: dict) -> None:
@@ -76,16 +80,26 @@ def _dependency_result_paths(tasks: list[dict]) -> set[str]:
 
 
 def _dependency_priority(task: dict, dependency_paths: set[str]) -> int:
-    local_dirs = list(task.get("local_result_dirs") or [])
-    if not local_dirs:
-        local_dir = task.get("local_result_dir") or task.get("result_dir")
-        if local_dir:
-            local_dirs.append(local_dir)
-    for local_dir in local_dirs:
-        prefix = str(local_dir).rstrip("/")
-        if prefix in dependency_paths:
-            return 0
-    return 1
+    return 0 if dependency_paths and result_destinations(task) & dependency_paths else 1
+
+
+def _ordered_tasks(tasks, dependency_paths, archive_file):
+    """Prefer prerequisites in either store, then the hot queue, then old pulls."""
+    hot_ids = {task.get("id") for task in tasks}
+    hot = [(task, _dependency_priority(task, dependency_paths))
+           for task in tasks if task.get("status") == "done" and not task.get("result_synced_at")]
+    for priority in (0, 1):
+        for task, rank in hot:
+            if rank == priority:
+                yield priority, task, False
+        if archive_file is None or (priority == 0 and not dependency_paths):
+            continue
+        for task in pending_tasks(
+            archive_file, exclude=hot_ids, dependencies=dependency_paths if priority == 0 else None
+        ):
+            if priority == 0:
+                hot_ids.add(task["id"])  # Do not retry dependencies in the ordinary pass.
+            yield priority, task, True
 
 
 def _snapshot_candidates(
@@ -101,15 +115,9 @@ def _snapshot_candidates(
         now = deps.now()
         tasks = list(state.get("tasks", []))
         dependency_paths = _dependency_result_paths(tasks)
-        ordered_tasks = [
-            (_dependency_priority(task, dependency_paths), task)
-            for task in tasks
-            if task.get("status") == "done"
-            and not task.get("result_synced_at")
-            and int(task.get("result_sync_attempts") or 0) < deps.result_sync_max_attempts
-        ]
-        ordered_tasks.sort(key=lambda item: item[0])
-        for priority, task in ordered_tasks:
+        archive_file = deps.archive_file if state.get("result_sync_backlog") else None
+        claims = []
+        for priority, task, cold in _ordered_tasks(tasks, dependency_paths, archive_file):
             is_dependency = priority == 0
             if is_dependency:
                 if dependency_candidates >= dependency_limit:
@@ -160,9 +168,17 @@ def _snapshot_candidates(
             task["result_syncing_at"] = now
             task["result_syncing_pid"] = deps.getpid()
             candidates.append(_candidate_from_task(task, result_dir, result_dirs, host))
+            if cold:
+                claims.append(task)
             if is_dependency:
                 dependency_candidates += 1
-        if candidates:
+                if dependency_candidates >= dependency_limit and len(candidates) >= limit:
+                    break
+            elif len(candidates) >= limit:
+                break
+        if claims:
+            store_records(archive_file, pending=claims, history=[])
+        if len(candidates) > len(claims):
             deps.save_state(state)
     return candidates
 
@@ -171,10 +187,17 @@ def _commit_results(results: list[tuple[str, bool, str]], deps: ResultSyncDeps) 
     with deps.state_lock():
         state = deps.load_state()
         by_id = {task["id"]: task for task in state.get("tasks", [])}
+        archive_file = deps.archive_file if state.get("result_sync_backlog") else None
+        pending, history = [], []
+        changed_hot = False
         for task_id, ok, msg in results:
-            task = by_id.get(task_id)
+            cold = task_id not in by_id and archive_file is not None
+            task = pending_task(archive_file, task_id) if cold else by_id.get(task_id)
             if not task:
                 continue
+            if cold and task.get("result_syncing_pid") != deps.getpid():
+                continue
+            changed_hot |= not cold
             task.pop("result_syncing_at", None)
             task.pop("result_syncing_pid", None)
             if task.get("status") != "done":
@@ -186,7 +209,15 @@ def _commit_results(results: list[tuple[str, bool, str]], deps: ResultSyncDeps) 
                 task["result_sync_error"] = msg[:300]
                 if not transport_waiting(msg):
                     task["result_sync_attempts"] = int(task.get("result_sync_attempts") or 0) + 1
-        deps.save_state(state)
+            if cold:
+                if ok or int(task.get("result_sync_attempts") or 0) >= deps.result_sync_max_attempts:
+                    history.append(task)
+                else:
+                    pending.append(task)
+        if pending or history:
+            store_records(archive_file, pending=pending, history=history)
+        if changed_hot:
+            deps.save_state(state)
 
 
 def sync_completed_results_outside_lock(

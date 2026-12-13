@@ -8,7 +8,11 @@ configuration.
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
 import re
+import subprocess
+import time
 from dataclasses import dataclass
 from typing import Any, Callable
 
@@ -144,16 +148,52 @@ def schedulable_windows_cpu_from_logical(logical_cores: int, info: dict) -> int:
     return max(1, declared or observed or 1)
 
 
+def _monitor_fields(raw: str) -> dict:
+    """Keep optional display data independent of the Windows CPU budget."""
+    result = {"gpu_probe_error": "Windows GPU telemetry unavailable",
+              "process_probe_error": "Windows process telemetry unavailable"}
+    for line in raw.splitlines():
+        if not line.startswith("WINDOWS_MONITOR "):
+            continue
+        try:
+            data = json.loads(line.split(" ", 1)[1])
+        except ValueError:
+            continue
+        if not isinstance(data, dict):
+            continue
+        gpus = data.get("monitor_gpus")
+        if (isinstance(gpus, list) and gpus and all(
+                isinstance(g, dict) and isinstance(g.get("name"), str)
+                and all(type(g.get(key)) is int for key in
+                        ("idx", "used_mb", "free_mb", "total_mb", "util_pct")) for g in gpus)):
+            result.pop("gpu_probe_error")
+            result["monitor_gpus"] = gpus
+        rows = data.get("processes")
+        if isinstance(rows, list) and all(
+                isinstance(p, dict) and isinstance(p.get("comm"), str)
+                and isinstance(p.get("owner"), str) and isinstance(p.get("pcpu"), (int, float))
+                and isinstance(p.get("ancestors"), list) and all(type(a) is int for a in p["ancestors"])
+                and all(type(p.get(k)) is int for k in ("pid", "pgid", "elapsed_s", "rss_mb"))
+                for p in rows):
+            result.pop("process_probe_error")
+            result["process_snapshot"] = {"received_at": time.time(), "processes": rows}
+        break
+    return result
+
+
 def _parse_cheap_capacity_output(raw: str) -> dict:
     for line in reversed((raw or "").splitlines()):
         line = line.strip()
-        if re.match(r"^\d+\|\d+\|\d+$", line):
-            free_s, total_s, logical_s = line.split("|", 2)
-            return {
+        if re.fullmatch(r"\d+\|\d+\|\d+(?:\|[^|]*)?", line):
+            free_s, total_s, logical_s, *sample = line.split("|")
+            cap = {
                 "free_ram_mb": int(free_s),
                 "total_ram_mb": int(total_s),
                 "logical_cpu": int(logical_s),
             }
+            if sample and re.fullmatch(r"\d{1,3}", sample[0]) and int(sample[0]) <= 100:
+                cap["windows_host_cpu_pct"] = int(sample[0])
+            return cap
     return {}
 
 
@@ -165,15 +205,37 @@ def cheap_windows_host_capacity(
     timeout_s: float = 8.0,
 ) -> dict:
     """Return cheap Windows RAM/core counters without WMI/CIM."""
+    python = str(info.get("windows_python") or "")
+    if info.get("windows_monitor") and re.fullmatch(r"[A-Za-z]:[\\/][\w.\\/-]+", python):
+        # One Python process over SSH. The ordinary PowerShell capacity query
+        # remains available even if Python or the display probe is unavailable.
+        raw = b""
+        try:
+            proc = deps.run_subprocess(
+                deps.ssh_base_args(name) + [python, "-I", "-B", "-"],
+                input=Path(__file__).with_name("monitor.py").read_bytes(),
+                capture_output=True, timeout=max(timeout_s, 12),
+            )
+            raw = proc.stdout or b""
+        except subprocess.TimeoutExpired as exc:
+            raw = exc.output or b""
+        except (OSError, subprocess.SubprocessError):
+            pass
+        out = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else raw
+        cap = _parse_cheap_capacity_output(out)
+        if cap and cap["logical_cpu"] > 0 and cap["total_ram_mb"] > 0:
+            cap["monitor"] = _monitor_fields(out)
+            return cap
+
     try:
         rc, out, _ = deps.run_windows_ps(
-            name,
-            WINDOWS_CHEAP_CAPACITY_PS,
-            timeout=timeout_s,
-            check=False,
+            name, WINDOWS_CHEAP_CAPACITY_PS, timeout=timeout_s, check=False,
         )
         if rc == 0:
-            return _parse_cheap_capacity_output(out)
+            cap = _parse_cheap_capacity_output(out)
+            if cap and info.get("windows_monitor"):
+                cap["monitor"] = _monitor_fields("")
+            return cap
     except TransportBusy:
         raise
     except Exception:
@@ -279,6 +341,8 @@ def _queue_accounting_fallback(name: str, reason: str, *, deps: WindowsNodeProbe
         "os": "windows",
         "probe_fallback": "queue_accounting",
         "probe_fallback_reason": str(reason)[:200],
+        "windows_host_cpu_pct": cap.get("windows_host_cpu_pct"),
+        **cap.get("monitor", {}),
     }
 
 
@@ -337,6 +401,8 @@ def _probe_windows_node(name: str, *, deps: WindowsNodeProbeDeps) -> dict:
                 "physical_cpu": total_cpu,
                 "os": "windows",
                 "probe_fallback": "queue_cpu_live_ram",
+                "windows_host_cpu_pct": cap.get("windows_host_cpu_pct"),
+                **cap.get("monitor", {}),
             }
 
     try:

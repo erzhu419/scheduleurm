@@ -10,6 +10,8 @@ from functools import lru_cache
 from typing import Any, Callable, Optional
 
 from .inventory import WINDOWS_TASK_DISPATCH_BLOCK_REASON
+from scheduler_cpu.capacity import reserved_cpu_slots_for_task
+from scheduler_cpu.lease_capacity import lease_fit
 
 
 @dataclass(frozen=True)
@@ -355,6 +357,16 @@ def gpu_task_cap_for_task(task: dict, node_info: dict):
 def node_schedulable_cpu_free(task: dict, node_state: dict, node_info: dict) -> tuple[int, str, int, int | None]:
     """CPU free used for placement, including optional live backfill."""
     raw_free = int((node_state or {}).get("free_cpu", 0) or 0)
+    if node_state.get("slurm_lease_active") and "slurm_lease_free_by_job" in node_state:
+        # Only one allocation can host a process. The physical margin has
+        # already been charged at probe time, before the shared QoS cap.
+        if int((task or {}).get("est_vram_mb") or 0) > 0 and "slurm_gpu_lease_free_by_job" in node_state:
+            gpu_fit_state = {
+                **node_state,
+                "slurm_lease_free_by_job": node_state["slurm_gpu_lease_free_by_job"],
+            }
+            return lease_fit(gpu_fit_state), "slurm_lease", raw_free, node_state.get("observed_free_cpu")
+        return lease_fit(node_state), "slurm_lease", raw_free, node_state.get("observed_free_cpu")
     observed = (node_state or {}).get("observed_free_cpu")
     observed_int = None
     try:
@@ -474,6 +486,8 @@ def node_resources_ok(task: dict, node_state: dict, node_info: dict,
             return False, local_gpu_block
         if not ((node_state or {}).get("name") == "local" and deps.task_is_gpu_capacity_task(task)):
             needed_cpu = task.get("cpu_cores", deps.default_cpu_cores)
+            if node_state.get("slurm_lease_active"):
+                needed_cpu = reserved_cpu_slots_for_task(task, default_cpu_cores=deps.default_cpu_cores)
             sched_free_cpu, cpu_source, slot_free_cpu, observed_free_cpu = node_schedulable_cpu_free(
                 task, node_state, node_info
             )

@@ -12,6 +12,7 @@ from dataclasses import dataclass
 import getpass
 import hashlib
 import json
+import math
 import os
 import re
 import secrets
@@ -33,16 +34,16 @@ except ModuleNotFoundError:
     from ..scheduler_transport.budget import TransportBusy
 
 
+DEFAULT_LEASE_ROOT = "~/scheduleurm_work/.slurm_leases"
+DEFAULT_SLURM_BIN_DIR = ""
+
+
 def _completion_wrapper(inner: str, status_path: str, status_token: str) -> str:
     try:
         from scheduler_backend.local_launch import _completion_wrapper as _impl
     except ModuleNotFoundError:
         from ..scheduler_backend.local_launch import _completion_wrapper as _impl
     return _impl(inner, status_path, status_token)
-
-
-DEFAULT_LEASE_ROOT = "~/scheduleurm_work/.slurm_leases"
-DEFAULT_SLURM_BIN_DIR = ""
 
 
 def node_uses_slurm_lease(node: Optional[str], node_configs: dict) -> bool:
@@ -57,7 +58,7 @@ def lease_settings_for_node(node: str, node_configs: dict) -> dict:
     if "slurm_lease_qos" in info:
         qos = str(info.get("slurm_lease_qos") or "").strip()
     else:
-        qos = str(os.environ.get("SCHEDULEURM_SLURM_LEASE_QOS", "research") or "").strip()
+        qos = str(os.environ.get("SCHEDULEURM_SLURM_LEASE_QOS", "normal") or "").strip()
     raw_max_total = info.get("slurm_lease_max_total_cpus")
     if raw_max_total is None:
         max_total_cpus = 48 if qos == "research" else 0
@@ -70,7 +71,19 @@ def lease_settings_for_node(node: str, node_configs: dict) -> dict:
     )
     if max_total_cpus > 0:
         max_lease_cpus = min(max_lease_cpus, max_total_cpus)
-    explicit_root = str(info.get("slurm_lease_root") or os.environ.get("SCHEDULEURM_SLURM_LEASE_ROOT") or "").strip()
+    gpus_enabled = bool(info.get("slurm_lease_gpus_enabled"))
+    raw_max_total_gpus = info.get("slurm_lease_max_total_gpus")
+    if raw_max_total_gpus is None:
+        max_total_gpus = 2 if (gpus_enabled and qos == "research") else 0
+    else:
+        max_total_gpus = max(0, int(raw_max_total_gpus))
+    max_tasks_per_gpu = max(
+        0,
+        int(info.get("small_vram_max_tasks_per_gpu") or info.get("max_tasks_per_gpu") or 0),
+    )
+    explicit_root = str(
+        info.get("slurm_lease_root") or os.environ.get("SCHEDULEURM_SLURM_LEASE_ROOT") or ""
+    ).strip()
     if explicit_root:
         lease_root = explicit_root
     elif info.get("remote_workspace_root"):
@@ -95,6 +108,15 @@ def lease_settings_for_node(node: str, node_configs: dict) -> dict:
         "walltime": str(info.get("slurm_lease_walltime") or ""),
         "lease_start_timeout_s": max(5, int(info.get("slurm_lease_start_timeout_s") or 20)),
         "agent_python": str(info.get("slurm_lease_agent_python") or info.get("resume_scan_python") or ""),
+        "gpus_enabled": gpus_enabled,
+        "gpu_gres": str(info.get("slurm_lease_gpu_gres") or "gpu"),
+        "gpu_lease_cpus": max(1, int(info.get("slurm_lease_gpu_lease_cpus") or 8)),
+        "gpu_vram_mb": max(0, int(info.get("slurm_lease_gpu_vram_mb") or 0)),
+        "gpu_monitor_only": bool(info.get("slurm_lease_gpu_monitor_only")),
+        "max_total_gpus": max_total_gpus,
+        "max_tasks_per_gpu": max_tasks_per_gpu,
+        "nvidia_smi_path": str(info.get("nvidia_smi_path") or ""),
+        "nvidia_ld_path": str((info.get("launch_extra_env") or {}).get("LD_LIBRARY_PATH") or ""),
     }
 
 
@@ -117,6 +139,38 @@ def _lease_exit_status_path(lease_root: str, task_id: Any, launch_token: str) ->
     safe_id = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(task_id or "task"))
     digest = hashlib.sha256(str(launch_token or "").encode("utf-8", errors="replace")).hexdigest()[:24]
     return f"{lease_root.rstrip('/')}/status/exit_{safe_id}_{digest}.status"
+
+
+def _apply_lease_exit_status(task: dict, entry: dict, status: Any) -> None:
+    """Expose the per-launch sentinel using the running lifecycle's probe fields."""
+    token = task.get("exit_status_token")
+    if not token or not isinstance(status, dict) or status.get("token") != token:
+        return
+    # The broker decodes the shell return code as a JSON integer. Never
+    # coerce a malformed value (e.g. false or a fractional number) to zero.
+    rc = status.get("exit_code")
+    if type(rc) is not int:
+        return
+    try:
+        finished_at = float(status["finished_at"]) + float(task.get("remote_clock_offset_s") or 0)
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return
+    if not math.isfinite(finished_at) or finished_at <= 0:
+        return
+    entry["exit_status"] = status
+    # A stale heartbeat can be unknown even though the wrapper already
+    # wrote the status file. Do not supersede a positive liveness probe.
+    if entry["state"] not in ("dead", "unknown"):
+        return
+    entry.update(
+        state="dead",
+        exit_code=rc,
+        terminal_ok=rc == 0,
+        backend_finished_at=finished_at,
+        backend_state="SLURM_LEASE_EXIT_STATUS",
+        terminal_reason=f"Slurm lease task exit-status sentinel recorded rc={rc}",
+        terminal_diagnosis_deferred=True,
+    )
 
 
 def _deploy_scripts_command(lease_root: str) -> str:
@@ -265,7 +319,7 @@ def probe_slurm_lease_nodes_batch(
     eligible = [n for n in names if node_uses_slurm_lease(n, deps.node_configs)]
     if not eligible:
         return {}
-    # Group by (lease_root, qos, partition, cpus_per_slot, max_total_cpus, max_jobs)
+    # Group by (lease_root, slurm_bin_dir, partition, qos, cpus_per_slot, max_total_cpus, max_jobs, gpu_settings)
     groups: dict[tuple, list[str]] = defaultdict(list)
     for name in eligible:
         cfg = lease_settings_for_node(name, deps.node_configs)
@@ -277,29 +331,53 @@ def probe_slurm_lease_nodes_batch(
             cfg["cpus_per_slot"],
             cfg["max_total_cpus"],
             cfg["max_jobs"],
+            cfg["gpus_enabled"],
+            cfg["max_total_gpus"],
+            cfg["gpu_lease_cpus"],
+            cfg["gpu_vram_mb"],
         )
         groups[gkey].append(name)
 
     results: dict[str, dict] = {}
     for gkey, group_names in groups.items():
-        lease_root, slurm_bin_dir, partition, qos, cpus_per_slot, max_total_cpus, max_jobs = gkey
+        (
+            lease_root,
+            slurm_bin_dir,
+            partition,
+            qos,
+            cpus_per_slot,
+            max_total_cpus,
+            max_jobs,
+            gpus_enabled,
+            max_total_gpus,
+            gpu_lease_cpus,
+            gpu_vram_mb,
+        ) = gkey
         rep = group_names[0]
         target_names = [lease_settings_for_node(n, deps.node_configs)["target_node"] for n in group_names]
         probe_started_at = deps.now()
+        probe_args = [
+            "probe",
+            "--nodes", *target_names,
+            "--qos", qos,
+            "--partition", partition,
+            "--cpus-per-slot", str(cpus_per_slot),
+            "--max-total-cpus", str(max_total_cpus),
+            "--max-jobs", str(max_jobs),
+        ]
+        if gpus_enabled:
+            probe_args.extend([
+                "--gpu-enabled",
+                "--max-total-gpus", str(max_total_gpus),
+                "--gpu-lease-cpus", str(gpu_lease_cpus),
+                "--gpu-vram-mb", str(gpu_vram_mb),
+            ])
         try:
             ok, data, err = _invoke_broker(
                 rep,
                 lease_root,
                 slurm_bin_dir,
-                [
-                    "probe",
-                    "--nodes", *target_names,
-                    "--qos", qos,
-                    "--partition", partition,
-                    "--cpus-per-slot", str(cpus_per_slot),
-                    "--max-total-cpus", str(max_total_cpus),
-                    "--max-jobs", str(max_jobs),
-                ],
+                probe_args,
                 payload=None,
                 timeout=20,
                 run_on=deps.run_on,
@@ -353,6 +431,15 @@ def probe_slurm_lease_nodes_batch(
 
             total_cpu = int(info.get("cpu_cores") or row.get("slurm_total_cpus") or 1)
             free_slots = max(0, min(total_cpu, int(row.get("free_slots") or 0)))
+            # zndx exposes SMT threads as Slurm CPUs. Budget one physical
+            # core per worker, including other users' allocations. An idle
+            # slot in our own allocation is available for reuse.
+            physical = int(info.get("physical_cores") or 0)
+            if physical and row.get("slurm_alloc_cpus") is not None:
+                committed = max(0, int(row["slurm_alloc_cpus"])
+                                - int(row.get("lease_slots_free") or 0) * cpus_per_slot)
+                free_slots = min(free_slots, max(0, physical - committed
+                                 - int(info.get("reserved_cpu_cores") or 0)))
             probed_total_ram = int(row.get("total_ram_mb") or 0)
             free_ram = int(row.get("free_ram_mb") or 0)
             declared_ram = int(info.get("ram_mb") or 0)
@@ -366,10 +453,68 @@ def probe_slurm_lease_nodes_batch(
                 total_ram = free_ram + 1
             sched_free_ram = min(free_ram, total_ram) if total_ram else free_ram
 
+            cfg = lease_settings_for_node(name, deps.node_configs)
+            gpu_cards: list[dict] = []
+            monitor_gpus: list[dict] = []
+            expandable_gpus = int(row.get("expandable_gpus") or 0)
+            if free_slots <= 0:
+                expandable_gpus = 0
+            if cfg["gpus_enabled"]:
+                raw_lease_cards = list(row.get("lease_gpu_cards") or [])
+                used_indices: set[int] = set()
+                for card in raw_lease_cards:
+                    if not isinstance(card, dict):
+                        continue
+                    idx = int(card.get("idx") or 0)
+                    used_indices.add(idx)
+                    t_mb = int(card.get("total_mb") or cfg["gpu_vram_mb"] or 0)
+                    u_mb = int(card.get("used_mb") or 0)
+                    f_mb = int(card.get("free_mb") if card.get("free_mb") is not None else max(0, t_mb - u_mb))
+                    gpu_cards.append({
+                        "idx": idx,
+                        "used_mb": u_mb,
+                        "total_mb": t_mb,
+                        "free_mb": f_mb,
+                        "util_pct": int(card.get("util_pct") or 0),
+                        "lease_id": card.get("lease_id"),
+                        "slurm_job_id": card.get("slurm_job_id"),
+                        "lease_slots_free": int(card.get("lease_slots_free") or 0),
+                    })
+                total_gpus = max(
+                    int(row.get("slurm_total_gpus") or 0),
+                    len(gpu_cards) + expandable_gpus,
+                )
+                default_vram = (
+                    cfg["gpu_vram_mb"]
+                    or (gpu_cards[0]["total_mb"] if gpu_cards else 0)
+                    or 11264
+                )
+                unused_indices = [i for i in range(total_gpus) if i not in used_indices]
+                # Other users typically occupy low indices first; pick from the
+                # upper unused indices so displayed slots match Slurm's order.
+                picked = sorted(unused_indices[-expandable_gpus:]) if expandable_gpus > 0 else []
+                for idx in picked:
+                    gpu_cards.append({
+                        "idx": idx,
+                        "used_mb": 0,
+                        "total_mb": default_vram,
+                        "free_mb": default_vram,
+                        "util_pct": 0,
+                        "slurm_lease_expandable": True,
+                    })
+                gpu_cards.sort(key=lambda g: int(g.get("idx") or 0))
+                lease_driver_monitor_only = (
+                    bool(raw_lease_cards)
+                    and all(bool(c.get("gpu_monitor_only")) for c in raw_lease_cards if isinstance(c, dict))
+                )
+                if cfg["gpu_monitor_only"] or lease_driver_monitor_only:
+                    monitor_gpus = gpu_cards
+                    gpu_cards = []
+
             node_res = {
                 "name": name,
                 "alive": True,
-                "gpus": [],
+                "gpus": gpu_cards,
                 "free_ram_mb": sched_free_ram,
                 "actual_free_ram_mb": free_ram,
                 "total_ram_mb": total_ram,
@@ -388,6 +533,11 @@ def probe_slurm_lease_nodes_batch(
                 "slurm_lease_slots_total": int(row.get("lease_slots_total") or 0),
                 "slurm_lease_slots_used": int(row.get("lease_slots_used") or 0),
                 "slurm_lease_slots_free": int(row.get("lease_slots_free") or 0),
+                "slurm_lease_free_by_job": list(row.get("lease_free_by_job") or []),
+                "slurm_cpus_per_slot": cpus_per_slot,
+                "slurm_lease_pool": lease_root,
+                "slurm_lease_max_cpus": cfg["max_lease_cpus"],
+                "slurm_lease_chunk_cpus": int(info.get("slurm_lease_chunk_cpus") or 8),
                 "slurm_lease_job_ids": list(row.get("lease_job_ids") or []),
                 "slurm_lease_expandable_slots": int(row.get("expandable_slots") or 0),
                 "slurm_qos": data.get("qos"),
@@ -397,6 +547,20 @@ def probe_slurm_lease_nodes_batch(
                 "slurm_user_jobs": int(data.get("user_slurm_jobs") or 0),
                 "slurm_max_jobs": int(data.get("max_slurm_jobs") or 0),
             }
+            if monitor_gpus:
+                node_res["monitor_gpus"] = monitor_gpus
+            if cfg["gpus_enabled"] or int(row.get("slurm_total_gpus") or 0) > 0:
+                node_res.update({
+                    "slurm_total_gpus": int(row.get("slurm_total_gpus") or 0),
+                    "slurm_alloc_gpus": int(row.get("slurm_alloc_gpus") or 0),
+                    "slurm_idle_gpus": int(row.get("slurm_idle_gpus") or 0),
+                    "slurm_gpu_lease_count": int(row.get("gpu_lease_count") or 0),
+                    "slurm_expandable_gpus": expandable_gpus,
+                    "slurm_gpu_lease_free_by_job": list(row.get("gpu_lease_free_by_job") or []),
+                    "slurm_qos_gpus_used": int(data.get("qos_gpus_used") or 0),
+                    "slurm_qos_max_total_gpus": int(data.get("qos_max_total_gpus") or 0),
+                    "slurm_qos_remaining_gpus": data.get("qos_remaining_gpus"),
+                })
             user_threads = row.get("user_threads")
             user_thread_limit = row.get("user_thread_limit")
             if user_threads is not None:
@@ -516,11 +680,23 @@ class SlurmLeaseBackend:
         status_path = _lease_exit_status_path(resolved_lease_root, task_id, launch_token)
         wrapped_cmd = _completion_wrapper(inner, status_path, launch_token)
 
+        wants_gpu = bool(
+            cfg["gpus_enabled"]
+            and (task.get("gpu_idx") is not None or int(task.get("est_vram_mb") or 0) > 0)
+        )
+        need_gpus = max(1, int(task.get("gpu_count") or 1)) if wants_gpu else 0
+        target_gpu_idx = (
+            int(task["gpu_idx"])
+            if (wants_gpu and task.get("gpu_idx") is not None)
+            else None
+        )
+
         env_dict: dict[str, str] = {
-            "CUDA_VISIBLE_DEVICES": "",
             "SCHEDULEURM_TASK_ID": task_id,
             "SCHEDULEURM_LAUNCH_TOKEN": launch_token,
         }
+        if need_gpus == 0:
+            env_dict["CUDA_VISIBLE_DEVICES"] = ""
         for key, value in deps.safe_extra_env_items(deps.node_launch_extra_env(task)):
             env_dict[str(key)] = str(value)
 
@@ -538,6 +714,14 @@ class SlurmLeaseBackend:
             "env": env_dict,
             "reserved_slots": reserved_slots,
             "cpus_per_slot": cfg["cpus_per_slot"],
+            "need_gpus": need_gpus,
+            "target_gpu_idx": target_gpu_idx,
+            "gpu_gres": cfg["gpu_gres"],
+            "gpu_lease_cpus": cfg["gpu_lease_cpus"],
+            "max_total_gpus": cfg["max_total_gpus"],
+            "max_tasks_per_gpu": cfg["max_tasks_per_gpu"],
+            "nvidia_smi": cfg["nvidia_smi_path"],
+            "nvidia_ld_path": cfg["nvidia_ld_path"],
             "qos": cfg["qos"],
             "partition": cfg["partition"],
             "max_total_cpus": cfg["max_total_cpus"],
@@ -549,6 +733,11 @@ class SlurmLeaseBackend:
             "lease_start_timeout_s": cfg["lease_start_timeout_s"],
             "agent_python": cfg["agent_python"],
         }
+        info = deps.node_configs.get(node) or {}
+        if int(info.get("physical_cores") or 0) > 0:
+            broker_payload["physical_worker_limit"] = max(
+                0, int(info["physical_cores"]) - int(info.get("reserved_cpu_cores") or 0)
+            )
 
         try:
             ok, resp, err = _invoke_broker(
@@ -601,9 +790,12 @@ class SlurmLeaseBackend:
         task["lease_slurm_job_id"] = str(resp.get("slurm_job_id") or "")
         task["lease_task_key"] = task_key
         task["lease_client_id"] = client_id
+        if need_gpus > 0 and resp.get("gpu_idx") is not None:
+            task["gpu_idx"] = int(resp["gpu_idx"])
         deps.remember_last_placement(task)
         deps.set_current_usage(task, 0, 0, 0.0)
-        return True, f"lease={task['lease_id']} slurm_job={task['lease_slurm_job_id']} pid={pid}"
+        gpu_note = f" gpu={task['gpu_idx']}" if need_gpus > 0 and task.get("gpu_idx") is not None else ""
+        return True, f"lease={task['lease_id']} slurm_job={task['lease_slurm_job_id']}{gpu_note} pid={pid}"
 
     def batch_probe(self, state: dict) -> dict:
         deps = self.deps
@@ -682,8 +874,7 @@ class SlurmLeaseBackend:
                     "ram_mb": int(row.get("ram_mb") or 0),
                     "pcpu": float(row.get("pcpu") or 0.0),
                 }
-                if row.get("exit_status"):
-                    entry["exit_status"] = row["exit_status"]
+                _apply_lease_exit_status(t, entry, row.get("exit_status"))
                 if row.get("pid_identity_mismatch"):
                     entry["pid_identity_mismatch"] = True
                 if row.get("error"):

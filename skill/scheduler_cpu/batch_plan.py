@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Optional
 
+from .lease_capacity import batch_lease_caps
+
 from .capacity import (
     ceil_div,
     cpu_max_workers_per_process,
@@ -62,6 +64,7 @@ def cpu_batch_plan(
         )
         if avail > 0:
             caps.append((name, avail, total))
+    caps = batch_lease_caps(caps, states)
     if not caps:
         return []
     total_cap = sum(cap for _, cap, _total in caps)

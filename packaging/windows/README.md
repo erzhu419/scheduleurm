@@ -4,10 +4,10 @@
 
 ## 重要更新（@VERSION@）
 
-- **Slurm Lease 零 sudo 调度后端**：支持通过普通用户 Slurm 租约作业（`sbatch` + 共享 NFS 协调池）向 HPC 计算节点派发任务。所有任务均运行在 Slurm 作业 cgroup/cpuset 中，**在 `squeue` / Slurm 中完全可见，不再产生脱离 Slurm 的影子任务**。
+- **Slurm Lease 零 sudo 调度后端（CPU + GPU 全支持）**：支持通过普通用户 Slurm 租约作业（`sbatch` + 共享 NFS 协调池）向 HPC **CPU 与 GPU 计算节点**派发任务。所有任务均运行在 Slurm 作业 cgroup/cpuset 中，**在 `squeue` / Slurm 中完全可见，不再产生脱离 Slurm 的影子任务**。GPU 节点支持 `--gres=gpu`、同卡多任务打包、CPU-only 任务零 GPU 租约隔离，以及在节点 CUDA 用户态驱动异常时开启 `slurm_lease_gpu_monitor_only: true` 仅监控不派发 GPU 任务。
 - **多端共享租约**：同一账号下的多个 Windows / Linux / WSL 客户端指向同一个共享 NFS `slurm_lease_root` 时，会自动复用已有 Slurm 租约并按 QoS 限额协同核算，空闲超时后自动释放 Slurm 作业。
-- **非阻塞 Watcher 探测与 TUI 租约视图**：Watcher 并发采集节点与运行态，TUI 节点栏实时展示 `lease=...` 租约状态。
-- **支持原地升级**：若本机已安装旧版（如 `0.1.0+win.4`），直接关闭 watcher / TUI / MCP 后运行 `install.cmd` 即可原地升级，**自动保留 `state\` 下的 `nodes.json`、`queue.json`、历史和日志**。
+- **非阻塞 Watcher 探测、可靠退出码与 TUI 视图**：Watcher 并发采集节点与运行态，具备租约退出哨兵、容量等待不消耗重试次数、大队列 I/O 优化及原生 Windows CPU/GPU 轻量监控；TUI 节点栏实时展示 `Slurm idle=...`、`lease=...`、GPU 租约与 monitor-only 状态。
+- **支持原地升级**：若本机已安装旧版（如 `0.1.0+win.4` 或 `0.2.0`），直接关闭 watcher / TUI / MCP 后运行 `install.cmd` 即可原地升级，**自动保留 `state\` 下的 `nodes.json`、`queue.json`、历史和日志**。
 
 ## 全新安装 / 原地升级
 
@@ -24,12 +24,13 @@
 参考安装目录里的 `nodes.example.json` 修改 `state\nodes.json`：
 
 - **普通 SSH Linux 节点**：参考 `compute-a` 示例配置 `host`、`cpu_cores`、`ram_headroom_mb` 和 `capabilities`。
-- **Slurm 管控的 HPC 计算节点（推荐 / 禁止影子任务环境必需）**：参考 `hpc-node001` 示例：
+- **Slurm 管控的 HPC 计算节点（推荐 / 禁止影子任务环境必需）**：参考 `hpc-node001`（CPU 节点）与 `hpc-node007`（GPU 节点）示例：
   - 将 `host` 设为登录节点的 SSH 别名（可配合 `ssh_proxy_jump` / `ssh_proxy_jumps`）。
   - **删除旧版配置中的 `sudo_ssh_host` / `sudo_ssh_run_as`**。
-  - 设置 `"slurm_lease": true`、`"slurm_lease_node": "node001"`（对应 Slurm 节点名）、`"slurm_lease_partition": "cpu"`、`"slurm_lease_qos": "research"`（如集群无需指定 QoS 可设为 `""`）、`"slurm_lease_max_total_cpus": 48`。
+  - CPU 节点：设置 `"slurm_lease": true`、`"slurm_lease_node": "node001"`、`"slurm_lease_partition": "cpu"`、`"slurm_lease_qos": "normal"`（如集群无需指定 QoS 可设为 `""`）、`"slurm_lease_max_total_cpus": 0`。
+  - GPU 节点：额外设置 `"slurm_lease_partition": "gpu"`、`"slurm_lease_gpus_enabled": true`、`"slurm_lease_gpu_gres": "gpu"`、`"slurm_lease_gpu_lease_cpus": 8`、`"slurm_lease_gpu_vram_mb": 11264`（若节点用户态 CUDA 驱动异常可先设 `"slurm_lease_gpu_monitor_only": true` 仅监控不派发 GPU 任务）。
   - 设置 `"slurm_lease_root"` 指向集群共享 NFS 目录（如 `"/home/YOUR_USER/scheduleurm_work/.slurm_leases"` 或 `"~/scheduleurm_work/.slurm_leases"`；同账号多人共用时填相同路径即可共享租约池）。
-  - 若集群登录节点默认 `$PATH` 不含 Slurm 命令，可额外填写 `"slurm_bin_dir"`（例如 `"/cm/shared/apps/slurm/19.05.7/bin"`；未填时也会自动搜索 `$PATH` 及 `/cm/shared/apps/slurm/*/bin`）。
+  - 若集群登录节点默认 `$PATH` 不含 Slurm 命令，可额外填写 `"slurm_bin_dir"`（例如 `"/cm/shared/apps/slurm/<version>/bin"`；未填时也会自动搜索 `$PATH` 及 `/cm/shared/apps/slurm/*/bin`）。
 
 节点配置更改后重新打开界面或重启 watcher。需要自动派发时，双击 `start-watcher.cmd` 并保留窗口；也可用 `.\scheduleurm.cmd dispatch` 手动派发。安装时不会启用开机自启。
 

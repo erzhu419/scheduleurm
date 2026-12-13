@@ -18,6 +18,7 @@ import argparse
 import fcntl
 import json
 import os
+import shutil
 import signal
 import socket
 import subprocess
@@ -71,6 +72,161 @@ def _cpuset_count():
         return int(os.environ.get("SLURM_CPUS_PER_TASK") or os.cpu_count() or 1)
     except Exception:
         return 1
+
+
+def _parse_gpu_indices(raw):
+    text = str(raw or "").strip()
+    if not text:
+        return []
+    out = []
+    for part in text.split(","):
+        tok = part.strip()
+        if not tok:
+            continue
+        if "-" in tok:
+            bounds = tok.split("-", 1)
+            try:
+                lo, hi = int(bounds[0]), int(bounds[1])
+                if lo <= hi:
+                    out.extend(range(lo, hi + 1))
+                    continue
+            except ValueError:
+                pass
+        try:
+            out.append(int(tok))
+        except ValueError:
+            continue
+    return out
+
+
+def _parse_logical_cuda_devices(raw, count):
+    text = str(raw or "").strip()
+    if text and text.lower() not in ("nodevfiles", "none"):
+        items = [x.strip() for x in text.split(",") if x.strip()]
+        if items:
+            return items
+    return [str(i) for i in range(max(0, int(count or 0)))]
+
+
+def _query_nvidia_smi(smi_path, env, query_args):
+    try:
+        proc = subprocess.run(
+            [smi_path] + list(query_args),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=4,
+        )
+        if proc.returncode != 0:
+            return None
+        return proc.stdout.decode("utf-8", "replace")
+    except Exception:
+        return None
+
+
+def _gpu_metrics(nvidia_smi_hint, nvidia_ld_path, physical_gpus):
+    """Query live VRAM/util for GPUs allocated to this Slurm lease."""
+    if not physical_gpus:
+        return [], {}, False
+    base_env = os.environ.copy()
+    if nvidia_ld_path:
+        old_ld = base_env.get("LD_LIBRARY_PATH") or ""
+        base_env["LD_LIBRARY_PATH"] = "%s:%s" % (nvidia_ld_path, old_ld) if old_ld else nvidia_ld_path
+
+    gpu_query = [
+        "--query-gpu=index,uuid,memory.used,memory.total,memory.free,utilization.gpu",
+        "--format=csv,noheader,nounits",
+    ]
+    apps_query = [
+        "--query-compute-apps=gpu_uuid,pid,used_memory",
+        "--format=csv,noheader,nounits",
+    ]
+
+    smi_path = None
+    smi_env = base_env
+    monitor_only = False
+    raw_gpus = None
+
+    candidates = []
+    if nvidia_smi_hint:
+        candidates.append(nvidia_smi_hint)
+    found_on_path = shutil.which("nvidia-smi", path=base_env.get("PATH"))
+    if found_on_path and found_on_path not in candidates:
+        candidates.append(found_on_path)
+
+    for cand in candidates:
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            out = _query_nvidia_smi(cand, base_env, gpu_query)
+            if out is not None and out.strip():
+                smi_path = cand
+                raw_gpus = out
+                break
+
+    if raw_gpus is None:
+        # Fallback to private read-only NVML copy matching loaded kernel module
+        # when system CUDA driver libraries are broken/mismatched.
+        try:
+            with open("/sys/module/nvidia/version", "r") as handle:
+                drv_ver = handle.read().strip()
+        except OSError:
+            drv_ver = ""
+        if drv_ver:
+            priv_dir = os.path.join(os.path.expanduser("~"), ".local", "lib", "scheduleurm", "nvidia", drv_ver)
+            priv_smi = os.path.join(priv_dir, "nvidia-smi")
+            priv_nvml = os.path.join(priv_dir, "libnvidia-ml.so.1")
+            if os.path.isfile(priv_smi) and os.access(priv_smi, os.X_OK) and os.path.isfile(priv_nvml):
+                priv_env = os.environ.copy()
+                old_ld = priv_env.get("LD_LIBRARY_PATH") or ""
+                priv_env["LD_LIBRARY_PATH"] = "%s:%s" % (priv_dir, old_ld) if old_ld else priv_dir
+                out = _query_nvidia_smi(priv_smi, priv_env, gpu_query)
+                if out is not None and out.strip():
+                    smi_path = priv_smi
+                    smi_env = priv_env
+                    raw_gpus = out
+                    monitor_only = True
+
+    if raw_gpus is None:
+        return [], {}, False
+
+    cards = []
+    for pos, line in enumerate(raw_gpus.splitlines()):
+        bits = [x.strip() for x in line.split(",")]
+        if len(bits) < 6:
+            continue
+        try:
+            log_idx = int(bits[0])
+            used_mb = int(float(bits[2]))
+            total_mb = int(float(bits[3]))
+            free_mb = int(float(bits[4]))
+            util_pct = int(float(bits[5]))
+        except ValueError:
+            continue
+        phys_idx = physical_gpus[pos] if pos < len(physical_gpus) else log_idx
+        cards.append({
+            "idx": int(phys_idx),
+            "logical_idx": log_idx,
+            "uuid": bits[1],
+            "used_mb": used_mb,
+            "total_mb": total_mb,
+            "free_mb": free_mb,
+            "util_pct": util_pct,
+        })
+
+    pid_vram = {}
+    if smi_path:
+        raw_apps = _query_nvidia_smi(smi_path, smi_env, apps_query) or ""
+        for line in raw_apps.splitlines():
+            bits = [x.strip() for x in line.split(",")]
+            if len(bits) < 3:
+                continue
+            try:
+                pid = int(bits[1])
+                used_mb = int(float(bits[2]))
+            except ValueError:
+                continue
+            pid_vram[pid] = pid_vram.get(pid, 0) + used_mb
+
+    return cards, pid_vram, monitor_only
 
 
 def _proc_stat_info(pid):
@@ -250,10 +406,12 @@ def _sum_pss_kb(pids):
 
 
 class LeaseAgent(object):
-    def __init__(self, lease_dir, broker_lock, idle_timeout_s):
+    def __init__(self, lease_dir, broker_lock, idle_timeout_s, nvidia_smi="", nvidia_ld_path=""):
         self.lease_dir = lease_dir
         self.broker_lock = broker_lock
         self.idle_timeout_s = max(15.0, float(idle_timeout_s))
+        self.nvidia_smi = str(nvidia_smi or "")
+        self.nvidia_ld_path = str(nvidia_ld_path or "")
         self.req_dir = os.path.join(lease_dir, "requests")
         self.resp_dir = os.path.join(lease_dir, "responses")
         self.ready_path = os.path.join(lease_dir, "ready.json")
@@ -263,6 +421,13 @@ class LeaseAgent(object):
         self.hostname = socket.gethostname()
         self.slurm_job_id = str(os.environ.get("SLURM_JOB_ID") or "")
         self.cpuset_count = _cpuset_count()
+        self.physical_gpus = _parse_gpu_indices(
+            os.environ.get("SLURM_JOB_GPUS") or os.environ.get("SLURM_STEP_GPUS") or ""
+        )
+        self.logical_cuda_devices = (
+            _parse_logical_cuda_devices(os.environ.get("CUDA_VISIBLE_DEVICES"), len(self.physical_gpus))
+            if self.physical_gpus else []
+        )
         self.started_at = time.time()
         self.tasks = {}
         self.idle_since = self.started_at
@@ -302,6 +467,8 @@ class LeaseAgent(object):
                 "remote_now": time.time(),
                 "slurm_job_id": self.slurm_job_id,
                 "hostname": self.hostname,
+                "gpu_idx": existing.get("gpu_idx"),
+                "physical_gpus": list(self.physical_gpus),
                 "reused_receipt": True,
             }
         cwd = str(req.get("cwd") or "")
@@ -334,6 +501,39 @@ class LeaseAgent(object):
             else:
                 env[str(k)] = str(v)
 
+        need_gpus = max(0, int(req.get("need_gpus") or 0))
+        target_gpu_idx = req.get("target_gpu_idx")
+        assigned_gpu_idx = None
+        if need_gpus > 0:
+            if len(self.physical_gpus) < need_gpus:
+                return {
+                    "ok": False,
+                    "error": "lease on %s holds %d GPU(s), task requires %d"
+                    % (self.hostname, len(self.physical_gpus), need_gpus),
+                }
+            if need_gpus == 1:
+                pos = 0
+                if target_gpu_idx is not None:
+                    try:
+                        t_idx = int(target_gpu_idx)
+                        if t_idx in self.physical_gpus:
+                            pos = self.physical_gpus.index(t_idx)
+                    except (TypeError, ValueError):
+                        pass
+                assigned_gpu_idx = self.physical_gpus[pos]
+                logical_dev = (
+                    self.logical_cuda_devices[pos]
+                    if pos < len(self.logical_cuda_devices)
+                    else str(pos)
+                )
+                env["CUDA_VISIBLE_DEVICES"] = logical_dev
+            else:
+                assigned_gpu_idx = self.physical_gpus[0]
+                devs = self.logical_cuda_devices[:need_gpus] or [str(i) for i in range(need_gpus)]
+                env["CUDA_VISIBLE_DEVICES"] = ",".join(devs)
+        else:
+            env["CUDA_VISIBLE_DEVICES"] = ""
+
         started_at = time.time()
         try:
             with open(log_path, "wb") as log_fh, open(os.devnull, "rb") as devnull:
@@ -361,6 +561,8 @@ class LeaseAgent(object):
             "start_ticks": start_ticks,
             "started_at": started_at,
             "reserved_slots": max(1, int(req.get("reserved_slots") or 1)),
+            "need_gpus": need_gpus,
+            "gpu_idx": assigned_gpu_idx,
             "log_path": log_path,
             "exit_status_path": status_path,
             "exit_status_token": status_token,
@@ -377,6 +579,8 @@ class LeaseAgent(object):
             "remote_now": time.time(),
             "slurm_job_id": self.slurm_job_id,
             "hostname": self.hostname,
+            "gpu_idx": assigned_gpu_idx,
+            "physical_gpus": list(self.physical_gpus),
         }
 
     def _handle_kill(self, req):
@@ -429,7 +633,7 @@ class LeaseAgent(object):
             self._save_tasks()
         return {"ok": True, "rc": 0, "message": "killed"}
 
-    def _collect_task_telemetry(self):
+    def _collect_task_telemetry(self, pid_vram_mb=None):
         self._reap_children()
         children, rss_kb, pcpu, stat_map, pgid_map = _ps_tree_snapshot()
         now = time.time()
@@ -446,6 +650,7 @@ class LeaseAgent(object):
             exit_status = _read_exit_status(rec.get("exit_status_path"), rec.get("exit_status_token"))
             alive_pids = []
             ram_mb = 0
+            vram_mb = 0
             cpu_pct = 0.0
             if alive_root:
                 tree = _descendants_of([pid], children)
@@ -465,6 +670,8 @@ class LeaseAgent(object):
                     ram_mb = int(round(pss_kb / 1024.0))
                 else:
                     ram_mb = int(round(sum(rss_kb.get(p, 0) for p in alive_pids) / 1024.0))
+                if pid_vram_mb:
+                    vram_mb = int(sum(pid_vram_mb.get(p, 0) for p in alive_pids))
                 cpu_pct = round(sum(pcpu.get(p, 0.0) for p in alive_pids), 2)
                 active_count += 1
                 active_slots += max(1, int(rec.get("reserved_slots") or 1))
@@ -482,9 +689,11 @@ class LeaseAgent(object):
                 "alive": bool(alive_root),
                 "identity_mismatch": bool(identity_mismatch),
                 "alive_pids": alive_pids,
+                "vram_mb": vram_mb,
                 "ram_mb": ram_mb,
                 "pcpu": cpu_pct,
                 "reserved_slots": max(1, int(rec.get("reserved_slots") or 1)),
+                "gpu_idx": rec.get("gpu_idx"),
                 "started_at": rec.get("started_at"),
                 "exit_status": exit_status,
             }
@@ -502,7 +711,10 @@ class LeaseAgent(object):
         return task_rows, active_count, active_slots
 
     def write_heartbeat(self):
-        task_rows, active_count, active_slots = self._collect_task_telemetry()
+        gpu_cards, pid_vram_mb, gpu_monitor_only = _gpu_metrics(
+            self.nvidia_smi, self.nvidia_ld_path, self.physical_gpus
+        )
+        task_rows, active_count, active_slots = self._collect_task_telemetry(pid_vram_mb=pid_vram_mb)
         host = _host_metrics()
         payload = {
             "ts": time.time(),
@@ -510,6 +722,10 @@ class LeaseAgent(object):
             "agent_pid": os.getpid(),
             "slurm_job_id": self.slurm_job_id,
             "cpuset_count": self.cpuset_count,
+            "physical_gpus": list(self.physical_gpus),
+            "logical_cuda_devices": list(self.logical_cuda_devices),
+            "gpus": gpu_cards,
+            "gpu_monitor_only": bool(gpu_monitor_only),
             "active_task_count": active_count,
             "active_slots": active_slots,
             "idle_since": self.idle_since,
@@ -620,6 +836,8 @@ class LeaseAgent(object):
             "agent_pid": os.getpid(),
             "slurm_job_id": self.slurm_job_id,
             "cpuset_count": self.cpuset_count,
+            "physical_gpus": list(self.physical_gpus),
+            "logical_cuda_devices": list(self.logical_cuda_devices),
         }
         _atomic_write_json(self.ready_path, ready)
         self.write_heartbeat()
@@ -656,8 +874,16 @@ def main():
     parser.add_argument("--lease-dir", required=True)
     parser.add_argument("--broker-lock", required=True)
     parser.add_argument("--idle-timeout-s", type=float, default=180.0)
+    parser.add_argument("--nvidia-smi", default="")
+    parser.add_argument("--nvidia-ld-path", default="")
     args = parser.parse_args()
-    agent = LeaseAgent(args.lease_dir, args.broker_lock, args.idle_timeout_s)
+    agent = LeaseAgent(
+        args.lease_dir,
+        args.broker_lock,
+        args.idle_timeout_s,
+        nvidia_smi=args.nvidia_smi,
+        nvidia_ld_path=args.nvidia_ld_path,
+    )
     agent.run()
 
 

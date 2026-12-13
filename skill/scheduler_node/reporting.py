@@ -72,7 +72,7 @@ def print_node_summary(nodes: list, *, deps: NodeReportingDeps) -> None:
             deps.print_fn(f"  {display_name:11s} DOWN ({node.get('error','?')})")
             continue
         gpu_parts = []
-        for gpu in node["gpus"]:
+        for gpu in node.get("gpus") or node.get("monitor_gpus") or []:
             mem_pct = int(round(100 * gpu["used_mb"] / max(gpu["total_mb"], 1)))
             gpu_parts.append(
                 f"GPU{gpu['idx']}={deps.format_mem_gb(gpu['used_mb'])}/"
@@ -81,6 +81,10 @@ def print_node_summary(nodes: list, *, deps: NodeReportingDeps) -> None:
                 f"mem:{mem_pct}%, util:{gpu['util_pct']}%)"
             )
         gpu_str = ", ".join(gpu_parts) if gpu_parts else "CPU-only"
+        if node.get("monitor_gpus") and not node.get("gpus"):
+            gpu_str += " (GPU monitor only)"
+        elif node.get("gpu_probe_error") and not gpu_parts:
+            gpu_str = "GPU probe failed"
         load = node.get("loadavg", 0)
         reserve = int(deps.node_configs.get(node.get("name"), {}).get("reserved_cpu_cores") or 0)
         cpu_parts = []

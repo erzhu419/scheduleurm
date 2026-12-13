@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import subprocess
+
 from skill.scheduler_node import inventory as scheduler_nodes
-from skill.scheduler_probe.node import ProbeNodeDeps, parse_probe_output, probe_node
+from skill.scheduler_probe.node import ProbeNodeDeps, _probe_command, parse_probe_output, probe_node
 
 
 def _sample_output(*, loadavg="4.0", cores=16, threads="20 4096 30 1000"):
@@ -108,6 +110,49 @@ def test_node007_probe_does_not_count_64_smt_threads_as_physical_capacity():
         assert result["cores"] == 64
         assert result["total_cpu"] == 32
         assert result["free_cpu"] == expected_free
+
+
+def test_nvml_fallback_is_display_only_and_tracks_running_driver(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    driver = tmp_path / "version"
+    driver.write_text("535.261.03\n")
+    private = tmp_path / ".local/lib/scheduleurm/nvidia/535.261.03"
+    private.mkdir(parents=True)
+    (private / "libnvidia-ml.so.1").touch()
+    smi = private / "nvidia-smi"
+    smi.write_text(
+        '#!/bin/sh\n[ "${LD_LIBRARY_PATH%%:*}" = "${0%/*}" ] || exit 1\n'
+        'case "$1" in *memory.total*) echo "0, 750, 8192, 7200, 10";; '
+        '*) echo "0, 40";; esac\n'
+    )
+    smi.chmod(0o700)
+    # Keep the test independent of local graphics drivers and user processes.
+    command = _probe_command("/missing/nvidia-smi").replace("/sys/module/nvidia/version", str(driver))
+    command = command.partition("u=$(id -un")[0] + 'echo "$_sched_smi"'
+    def sample():
+        return subprocess.check_output(["bash", "-c", command], timeout=5, text=True)
+
+    out = sample()
+    assert out.strip().endswith(str(smi))
+    info = scheduler_nodes.NODES["node007"]
+    node = parse_probe_output("node007", info, out, deps=_deps())
+    assert node["alive"] and node["gpus"] == []
+    assert node["monitor_gpus"][0]["util_pct"] == 30
+    assert node["monitor_gpus"][0]["free_mb"] == 7200
+    assert "gpu_probe_error" not in node
+
+    driver.write_text("535.999.00\n")
+    node = parse_probe_output("node007", info, sample(), deps=_deps())
+    assert node["alive"] and node["gpus"] == []
+    assert "monitor_gpus" not in node and "nvidia-smi" in node["gpu_probe_error"]
+
+
+def test_nvml_error_keeps_cpu_and_memory_and_is_not_a_cpu_only_node():
+    out = "Failed to initialize NVML: Driver/library version mismatch\n===SEP===\n" + _sample_output().split("===SEP===\n", 1)[1]
+    node = parse_probe_output("gpu_b", scheduler_nodes.NODES["gpu_b"], out, deps=_deps())
+    assert not node["gpus"] and "mismatch" in node["gpu_probe_error"]
+    assert node["alive"] and node["free_ram_mb"] == 30000 and node["cores"] == 16
+    assert "gpu_probe_error" not in parse_probe_output("cpu", {}, out, deps=_deps())
 
 
 def test_local_probe_prefers_windows_nvidia_smi_and_folds_host_extras():

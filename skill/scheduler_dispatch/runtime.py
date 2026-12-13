@@ -4,6 +4,9 @@ from __future__ import annotations
 
 from typing import Any, Mapping, Optional
 
+from scheduler_cpu.capacity import reserved_cpu_slots_for_task
+from scheduler_cpu.lease_capacity import debit_lease
+
 
 def _ns(namespace: Mapping[str, Any], name: str) -> Any:
     return namespace[name]
@@ -112,6 +115,9 @@ def build_dispatch_runtime_exports(namespace: dict[str, Any]) -> dict[str, Any]:
                 )
                 else task.get("cpu_cores", _ns(namespace, "DEFAULT_CPU_CORES"))
             )
+            if node_state.get("slurm_lease_active"):
+                cpu_debit = reserved_cpu_slots_for_task(task, default_cpu_cores=1)
+                debit_lease(nodes, node_state, cpu_debit)
             node_state["free_cpu"] = max(0, node_state.get("free_cpu", 0) - cpu_debit)
             if "cpu_slot_reserved" in node_state:
                 node_state["cpu_slot_reserved"] = int(
@@ -304,7 +310,6 @@ def build_dispatch_runtime_exports(namespace: dict[str, Any]) -> dict[str, Any]:
             progress_fn=progress_fn,
             deps=_ns(namespace, "_DeferredLaunchDeps")(
                 max_workers=_ns(namespace, "LAUNCH_EXEC_MAX_WORKERS"),
-                max_workers_per_node=_ns(namespace, "LAUNCH_EXEC_MAX_PER_NODE"),
                 commit_batch_size=_ns(namespace, "LAUNCH_COMMIT_BATCH_SIZE"),
                 commit_max_delay_s=_ns(namespace, "LAUNCH_COMMIT_MAX_DELAY_S"),
                 launch=_ns(namespace, "launch"),

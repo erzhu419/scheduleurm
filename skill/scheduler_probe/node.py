@@ -8,6 +8,7 @@ except ModuleNotFoundError:
     from ..scheduler_transport.budget import TransportBusy, control_transport
 
 from dataclasses import dataclass
+import shlex
 import time
 from typing import Any, Callable
 
@@ -36,15 +37,37 @@ def _nvidia_smi_path(name: str, info: dict, deps: ProbeNodeDeps) -> str:
     return nvsmi
 
 
+# A private NVML copy can read the loaded kernel driver even when an OS upgrade
+# broke the default CUDA installation. Such readings are for display only.
+_GPU_QUERY = r"""
+_sched_query() {
+    "$_sched_smi" --query-gpu=index,memory.used,memory.total,memory.free,utilization.gpu --format=csv,noheader,nounits 2>&1
+}
+if ! _sched_rows=$(_sched_query); then
+    _sched_version=$(cat /sys/module/nvidia/version 2>/dev/null)
+    _sched_dir="$HOME/.local/lib/scheduleurm/nvidia/$_sched_version"
+    if [ -n "$_sched_version" ] && [ -x "$_sched_dir/nvidia-smi" ] && [ -r "$_sched_dir/libnvidia-ml.so.1" ]; then
+        _sched_smi="$_sched_dir/nvidia-smi"
+        export LD_LIBRARY_PATH="$_sched_dir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+        echo '===MONITOR_GPU==='
+        _sched_rows=$(_sched_query) || _sched_smi=
+    else
+        _sched_smi=
+    fi
+fi
+printf '%s\n' "$_sched_rows"
+echo '===SEP==='
+"""
+
+
 def _probe_command(nvsmi: str) -> str:
     return (
-        f"{nvsmi} --query-gpu=index,memory.used,memory.total,memory.free,utilization.gpu "
-        "--format=csv,noheader,nounits 2>/dev/null; echo '===SEP==='; "
-        "awk '/^MemTotal:/{t=int($2/1024)} /^MemAvailable:/{a=int($2/1024)} END{print a; print t}' /proc/meminfo; echo '===SEP==='; "
+        f"_sched_smi={shlex.quote(nvsmi)}; " + _GPU_QUERY
+        + "awk '/^MemTotal:/{t=int($2/1024)} /^MemAvailable:/{a=int($2/1024)} END{print a; print t}' /proc/meminfo; echo '===SEP==='; "
         "nproc; echo '===SEP==='; "
         "awk '{print $1}' /proc/loadavg; echo '===SEP==='; "
-        f"for i in 1 2; do sleep 0.1; "
-        f"{nvsmi} --query-gpu=index,utilization.gpu --format=csv,noheader,nounits 2>/dev/null; "
+        'for i in 1 2; do [ -n "$_sched_smi" ] || break; sleep 0.1; '
+        '"$_sched_smi" --query-gpu=index,utilization.gpu --format=csv,noheader,nounits 2>/dev/null; '
         "echo '---SAMPLE---'; done; echo '===SEP==='; "
         "u=$(id -un 2>/dev/null || whoami); "
         "ut=$(ps -eLo user= 2>/dev/null | awk -v u=\"$u\" '$1==u{c++} END{print c+0}'); "
@@ -52,7 +75,7 @@ def _probe_command(nvsmi: str) -> str:
         "cg=$(cat /sys/fs/cgroup/pids.current 2>/dev/null || echo 0); "
         "cm=$(cat /sys/fs/cgroup/pids.max 2>/dev/null || echo 0); "
         "printf '%s %s %s %s\\n' \"$ut\" \"$ul\" \"$cg\" \"$cm\"; "
-        + process_probe_command(nvsmi)
+        + process_probe_command(None)
     )
 
 
@@ -72,7 +95,7 @@ def _parse_gpus(primary: str, samples: str) -> list[dict]:
     gpus = []
     for line in primary.strip().splitlines():
         bits = [x.strip() for x in line.split(",")]
-        if len(bits) < 5:
+        if len(bits) < 5 or not all(value.isdecimal() for value in bits[:5]):
             continue
         gpus.append({
             "idx": int(bits[0]),
@@ -136,6 +159,7 @@ def parse_probe_output(name: str, info: dict, out: str, *, deps: ProbeNodeDeps) 
     out = out.partition("===SCHEDULEURM_PROCESSES===")[0]
     parts = out.split("===SEP===")
     gpus = _parse_gpus(parts[0] if parts else "", parts[4] if len(parts) > 4 else "")
+    monitor_only = "===MONITOR_GPU===" in parts[0].splitlines()
     mem_lines = (
         [int(x) for x in parts[1].strip().split() if x.isdigit()]
         if len(parts) > 1 else []
@@ -168,7 +192,7 @@ def parse_probe_output(name: str, info: dict, out: str, *, deps: ProbeNodeDeps) 
     result = {
         "name": name,
         "alive": True,
-        "gpus": gpus,
+        "gpus": [] if monitor_only else gpus,
         "free_ram_mb": sched_free_ram,
         "actual_free_ram_mb": free_ram,
         "total_ram_mb": total_ram,
@@ -177,6 +201,11 @@ def parse_probe_output(name: str, info: dict, out: str, *, deps: ProbeNodeDeps) 
         "loadavg": loadavg,
         "cores": cores,
     }
+    if monitor_only and gpus:
+        result["monitor_gpus"] = gpus
+    if not gpus and "cuda" in (info.get("capabilities") or []):
+        lines = parts[0].replace("===MONITOR_GPU===", "").strip().splitlines()
+        result["gpu_probe_error"] = lines[0][:160] if lines else "nvidia-smi returned no GPU data"
     if user_threads is not None:
         result["user_threads"] = user_threads
     if user_thread_limit is not None:

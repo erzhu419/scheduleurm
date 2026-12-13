@@ -63,6 +63,8 @@ def build_control_runtime_exports(namespace: dict[str, Any]) -> dict[str, Any]:
             age_days,
             max_hot_terminal=max_hot_terminal,
             extra_archive_predicate=extra_archive_predicate,
+            node_configs=namespace.get("NODES"),
+            result_sync_max_attempts=namespace.get("RESULT_SYNC_MAX_ATTEMPTS"),
             now_fn=time.time,
         )
 
@@ -126,12 +128,23 @@ def build_control_runtime_exports(namespace: dict[str, Any]) -> dict[str, Any]:
         )
 
     def cmd_results(args):
+        def load_requested_archive_tasks():
+            if not args.task_ids:
+                return _ns(namespace, "load_archive_tasks")()
+            # Targeted queries should not materialize the entire history.
+            rows = []
+            for task_id in dict.fromkeys(args.task_ids):
+                task, source = _ns(namespace, "_find_task_record")(task_id)
+                if source == "archive":
+                    rows.append(task)
+            return rows
+
         return _ns(namespace, "_cmd_results_impl")(
             args,
             deps=_ns(namespace, "_ResultsCommandDeps")(
                 state_lock=_ns(namespace, "state_lock"),
                 load_state=_ns(namespace, "load_state"),
-                load_archive_tasks=_ns(namespace, "load_archive_tasks"),
+                load_archive_tasks=load_requested_archive_tasks,
                 task_result_artifacts_for_display=_ns(
                     namespace, "_task_result_artifacts_for_display"
                 ),

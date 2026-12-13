@@ -27,6 +27,14 @@ def build_cpu_submit_runtime_exports(namespace: dict[str, Any]) -> dict[str, Any
 
     def _cpu_plan_live_node_states(node_names: list) -> dict:
         want = set(node_names or [])
+        # A CPU-only plan needs one broker transaction, without waiting on
+        # Windows, GPU inventory or display-only process snapshots.
+        lease_probe = namespace.get("_probe_slurm_lease_nodes_batch")
+        if lease_probe and want and all(namespace["NODES"].get(n, {}).get("slurm_lease") for n in want):
+            samples = lease_probe(sorted(want))
+            folded = _ns(namespace, "_fold_claims_into_probe")(list(samples.values()))
+            states = {n["name"]: n for n in folded}
+            return {name: states.get(name, {"name": name, "alive": False}) for name in want}
         try:
             nodes = _ns(namespace, "probe_all")()
         except Exception:
@@ -109,6 +117,11 @@ def build_cpu_submit_runtime_exports(namespace: dict[str, Any]) -> dict[str, Any
         )
         if msg:
             sys.exit(msg)
+        if not allow_shared_result_dir and state.get("result_sync_backlog"):
+            paths = [spec.get("local_result_dir") or spec.get("result_dir") for spec in specs]
+            conflict = _ns(namespace, "_pending_result_conflict")(state, paths)
+            if conflict:
+                sys.exit(f"REFUSED: CPU batch result destination reserved by unsynced task {conflict}")
 
     def _submit_cpu_batch_command_deps():
         return _ns(namespace, "_build_submit_cpu_batch_command_deps")(namespace)

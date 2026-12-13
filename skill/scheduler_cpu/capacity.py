@@ -276,4 +276,9 @@ def apply_cpu_slot_accounting_to_nodes(
             node_state["cpu_slot_free"] = slot_free_cpu
             # `free_cpu` remains the conservative placement budget for compatibility.
             # Live telemetry stays in observed_free_cpu/observed_loadavg/loadavg.
-            node_state["free_cpu"] = slot_free_cpu
+            if node_state.get("slurm_lease_active"):
+                # The broker already charged active workers and all other
+                # Slurm jobs. Never enlarge that budget to the local slot cap.
+                node_state["free_cpu"] = min(slot_free_cpu, observed_free_cpu_int)
+            else:
+                node_state["free_cpu"] = slot_free_cpu

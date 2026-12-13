@@ -134,6 +134,33 @@ def test_remote_process_rows_render_filter_and_disappear_without_queue_writes(mo
     asyncio.run(run())
 
 
+def test_windows_observed_group_renders_host_cpu_and_unknown_owner(monkeypatch):
+    monkeypatch.setattr(tui.SchedulerTUI, "on_mount", lambda self: self._apply_table_columns(
+        self.query_one(DataTable)))
+    monkeypatch.setattr(tui, "_watcher_status_line", lambda: "")
+    workers = [{"pid": pid, "pgid": 100, "comm": "solver.exe", "pcpu": 3200,
+                "rss_mb": 512, "elapsed_s": 120} for pid in (100, 101)]
+    node = {"name": "windows_b", "os": "windows", "alive": True, "logical_cpu": 128,
+            "process_snapshot": {"processes": workers}}
+    state = {"tasks": []}
+
+    async def run():
+        app = tui.SchedulerTUI()
+        async with app.run_test(size=(179, 46)):
+            app._snap = {"state": state, "hist": {}, "nodes": [node]}
+            app._render_from_cache()
+            table = app.query_one(DataTable)
+            key = "ext-windows_b-unknown-100"
+            assert table.row_count == 1
+            assert table.get_cell(key, "node").plain == "windows_b:CPU"
+            assert table.get_cell(key, "owner").plain.startswith("unknown:external")
+            assert table.get_cell(key, "desc").plain == "CPU 50.0% solver.exe x2"
+            assert table.get_cell(key, "ram").plain == "~1.00GB"
+            assert state == {"tasks": []}
+
+    asyncio.run(run())
+
+
 def test_initial_state_load_runs_off_ui_thread(monkeypatch):
     ui_thread = threading.get_ident()
     threads = []

@@ -127,3 +127,15 @@ def test_success_clears_retry_and_cooldown_fields_but_preserves_warnings():
     assert task["last_block_reason"] == "warn: high cpu"
     assert calls == [("clear_claim", "t1")]
     assert events == [{"type": "launched", "task_id": "t1", "task": task, "msg": "pid=42"}]
+
+
+def test_slurm_capacity_wait_never_burns_launch_attempts():
+    for code in ("slurm_lease_capacity", "slurm_lease_job_limit"):
+        task = {"id": "t1", "status": "launching", "node": "node001",
+                "launch_fail_count": 2, "launch_token": "tok"}
+        calls, events = [], []
+        apply_launch_result_to_task(task, False, code + ": wait", events, deps=_deps(calls))
+        assert task["status"] == "queued" and task["node"] is None
+        assert task["launch_fail_count"] == 2 and "launch_failed_nodes" not in task
+        assert "launch_token" not in task and events[0]["type"] == "slurm_capacity_waiting"
+        assert calls == []

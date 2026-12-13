@@ -219,6 +219,11 @@ def test_codex_panel_reads_live_running_counts_and_switches_gears(tmp_path: Path
             assert app._codex_row_widgets[None].has_class("selected")
             alpha_txt = str(app._codex_row_widgets["acct-alpha"].render())
             assert "run:2" in alpha_txt and "余 98%" in alpha_txt
+            summary = "对话 0  子代理 0  其他 2  合计 2"
+            footer = app.query_one("#codex_footer")
+            assert footer.region.height == 2
+            assert summary in str(footer.render())
+            assert summary in str(app._codex_row_widgets["acct-alpha"].tooltip)
 
             # Click `acct-alpha` -> switches to smooth manual mode
             await pilot.click(app._codex_row_widgets["acct-alpha"])

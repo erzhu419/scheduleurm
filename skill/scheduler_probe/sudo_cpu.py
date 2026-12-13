@@ -14,6 +14,74 @@ from typing import Any, Callable
 from .processes import parse_process_snapshot, process_probe_command
 
 
+_BATCH_RESULT = re.compile(
+    r"__SCHED_NODE_BEGIN__\s+(\S+)\n(.*?)\n__SCHED_NODE_END__\s+\1\s+(\d+)",
+    re.S,
+)
+
+
+def _find_login_node(node_configs: dict) -> tuple[str | None, dict]:
+    for key in ("login_hpc",):
+        cfg = node_configs.get(key)
+        if isinstance(cfg, dict) and cfg.get("host") and cfg.get("ssh_user") and not cfg.get("retired"):
+            return key, cfg
+    for key, cfg in (node_configs or {}).items():
+        if isinstance(cfg, dict) and cfg.get("monitor_only") and cfg.get("host") and cfg.get("ssh_user") and not cfg.get("retired"):
+            return key, cfg
+    return None, {}
+
+
+@control_transport()
+def with_lease_process_snapshots(nodes: list, *, node_configs: dict, run_on: Callable) -> list:
+    """Enrich display rows without mutating Slurm's published capacity."""
+    login_name, login = _find_login_node(node_configs)
+    user = login.get("ssh_user")
+    if not login_name or not user or user == "root" or not login.get("host") or login.get("retired"):
+        return nodes
+    names = []
+    for node in nodes:
+        name = node.get("name", "")
+        info = node_configs.get(name) or {}
+        if not node.get("alive") or node.get("transport_waiting") or not node.get("slurm_lease_active"):
+            continue
+        if not info.get("slurm_lease") or not info.get("slurm_process_probe") or info.get("retired"):
+            continue
+        if (info.get("host") == login["host"] and info.get("ssh_user") == user
+                and info.get("slurm_lease_node") == name and re.fullmatch(r"node00[1-6]", name)):
+            names.append(name)
+    if not names:
+        return nodes
+
+    # One login connection. Bash process substitutions run concurrently and
+    # cat serializes the complete outputs, including large process lists.
+    probe = shlex.join(["su", user, "-s", "/bin/bash", "-c", process_probe_command()])
+    command = f"probe={shlex.quote(probe)}; cat " + " ".join(
+        f'<(body=$(timeout -k 1s 6s sudo -n /usr/bin/ssh {name} "$probe" </dev/null); '
+        f"printf '\\n__SCHED_NODE_BEGIN__ {name}\\n%s\\n__SCHED_NODE_END__ {name} %s\\n' "
+        '"$body" "$?")'
+        for name in names
+    )
+    extra = {name: {"process_probe_error": "process snapshot unavailable"} for name in names}
+    try:
+        rc, out, _ = run_on(login_name, command, timeout=10, check=False)
+    except (OSError, subprocess.SubprocessError, RuntimeError, UnicodeError):
+        rc, out = 1, ""
+    if rc == 0:
+        for name, body, status in _BATCH_RESULT.findall(out):
+            if name not in extra:
+                continue
+            if status != "0":
+                extra[name] = {"process_probe_error": f"process snapshot rc={status}"}
+                continue
+            try:
+                snapshot = parse_process_snapshot(body)
+            except TypeError:
+                continue
+            if isinstance(snapshot.get("process_snapshot", {}).get("processes"), list):
+                extra[name] = snapshot
+    return [{**node, **extra.get(node.get("name"), {})} for node in nodes]
+
+
 @dataclass(frozen=True)
 class SudoCpuBatchProbeDeps:
     node_configs: dict
@@ -196,12 +264,8 @@ def probe_sudo_cpu_nodes_batch(names: list[str], *, deps: SudoCpuBatchProbeDeps)
         return {name: {"name": name, "alive": False, "error": reason} for name in names}
 
     results = {}
-    pattern = re.compile(
-        r"__SCHED_NODE_BEGIN__\s+(\S+)\n(.*?)\n__SCHED_NODE_END__\s+\1\s+(\d+)",
-        re.S,
-    )
     seen = set()
-    for match in pattern.finditer(out or ""):
+    for match in _BATCH_RESULT.finditer(out or ""):
         name, body, rc_s = match.group(1), match.group(2), match.group(3)
         if name not in names:
             continue

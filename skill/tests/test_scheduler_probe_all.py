@@ -138,3 +138,38 @@ def test_watch_consumes_fast_node_without_waiting_and_never_uses_stale_capacity(
     assert batch.samples() == [{"name": "fast", "alive": True}, {"name": "slow", "alive": True}]
     clock[0] = 61
     assert batch.samples(consume=True) == []
+
+
+def test_watcher_refreshes_lease_capacity_while_other_inventory_is_blocked():
+    from skill.scheduler_probe.runtime import build_probe_runtime_exports
+    import time
+    started, release = Event(), Event()
+    calls = []
+
+    def sweep(*, publish, watch_lease_names):
+        assert watch_lease_names == ["node001"]
+        started.set()
+        assert release.wait(3)
+
+    def leases(names):
+        calls.append(1)
+        return {"node001": {"name": "node001", "free_cpu": len(calls)}}
+
+    runtime = build_probe_runtime_exports({
+        "NODES": {"node001": {"slurm_lease": True}, "other": {}},
+        "_probe_slurm_lease_nodes_batch": leases, "probe_all": sweep,
+        "_fold_claims_into_probe": lambda rows: rows, "notify": lambda *a, **k: None,
+    })
+    try:
+        for iteration in (1, 2):
+            assert runtime["_start_watch_capacity_probes"]()
+            assert started.wait(3)
+            deadline = time.monotonic() + 2
+            while runtime["_watch_capacity_samples"]() != [
+                    {"name": "node001", "free_cpu": iteration}] and time.monotonic() < deadline:
+                time.sleep(.01)
+            assert runtime["_watch_capacity_samples"](consume=True) == [
+                {"name": "node001", "free_cpu": iteration}]
+            assert runtime["_watch_capacity_samples"](consume=True) == []
+    finally:
+        release.set()

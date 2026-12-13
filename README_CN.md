@@ -50,7 +50,7 @@ GPU 在 dispatch 时通过 `nvidia-smi --query-gpu=memory.used,memory.total,util
 
 依赖：Python 3.10+，每个 GPU 节点上有 `nvidia-smi`，远程节点免密 SSH，可选 `systemd --user` 跑 watcher 守护。
 
-### Package / Release（`v0.2.0`）
+### Package / Release（`v0.2.1`）
 
 #### Linux / WSL（Python 3.10+）
 
@@ -59,7 +59,7 @@ GPU 在 dispatch 时通过 `nvidia-smi --query-gpu=memory.used,memory.total,util
 ```bash
 python3 -m venv ~/.venvs/scheduleurm
 ~/.venvs/scheduleurm/bin/python -m pip install \
-  'scheduleurm[mcp,tui] @ https://github.com/erzhu419/scheduleurm/releases/download/v0.2.0/scheduleurm-0.2.0-py3-none-any.whl'
+  'scheduleurm[mcp,tui] @ https://github.com/erzhu419/scheduleurm/releases/download/v0.2.1/scheduleurm-0.2.1-py3-none-any.whl'
 ~/.venvs/scheduleurm/bin/scheduleurm --version
 ```
 
@@ -67,7 +67,7 @@ python3 -m venv ~/.venvs/scheduleurm
 
 ```bash
 ~/.venvs/scheduleurm/bin/python -m pip install --upgrade \
-  'scheduleurm[mcp,tui] @ https://github.com/erzhu419/scheduleurm/releases/download/v0.2.0/scheduleurm-0.2.0-py3-none-any.whl'
+  'scheduleurm[mcp,tui] @ https://github.com/erzhu419/scheduleurm/releases/download/v0.2.1/scheduleurm-0.2.1-py3-none-any.whl'
 ~/.venvs/scheduleurm/bin/scheduleurm --version
 # 重启 watcher 加载新版代码：
 systemctl --user restart scheduler   # 或重启你手动运行的 scheduleurm watch
@@ -82,8 +82,8 @@ systemctl --user restart scheduler   # 或重启你手动运行的 scheduleurm w
 #### Windows 10/11 x64（便携压缩包：支持全新安装与原地升级）
 
 1. 在 [Releases](https://github.com/erzhu419/scheduleurm/releases) 下载
-   `Scheduleurm-0.2.0-Windows-x64.zip`，并**完整解压**（不要直接在系统压缩包预览窗口里双击运行）。
-2. **若从旧版（如 `0.1.0-win.4`）升级**：先关闭正在运行的 `start-watcher.cmd`、
+   `Scheduleurm-0.2.1-Windows-x64.zip`，并**完整解压**（不要直接在系统压缩包预览窗口里双击运行）。
+2. **若从旧版（如 `0.1.0-win.4` 或 `0.2.0`）升级**：先关闭正在运行的 `start-watcher.cmd`、
    `open-tui.cmd` 以及已连接该目录的 Codex / MCP 进程。
 3. 双击 `install.cmd`（或 PowerShell 运行 `.\install.cmd -InstallDir "D:\Apps\Scheduleurm"`），
    自动安装或**原地升级**到 `%LOCALAPPDATA%\Scheduleurm`（自带 Python 3.14、`textual`、
@@ -206,8 +206,10 @@ python3 $sch cancel t0042
   且租约空闲超过 `slurm_lease_idle_timeout_s` 后自动退出释放资源。
 - **Windows 大脚本兼容**：部署约 76 KB 租约代理/协调脚本时，Windows 侧会自动切换为
   `bash -s` 通过 SSH `stdin` 流式传输，不受 Windows `CreateProcess` 32,767 字符命令行长度限制。
-- **当前覆盖范围**：`SlurmLeaseBackend` 当前覆盖 CPU 计算节点；历史只读 `slurm_job_id`
-  记录仍由 `LegacyExternalBackend` 兼容展示。GPU 节点的 Slurm 租约（`--gres=gpu`）暂未包含。
+- **CPU + GPU 全覆盖（`v0.2.1+`）**：`SlurmLeaseBackend` 已同时支持 **CPU 与 GPU（`--gres=gpu`）计算节点**，
+  自动将 Slurm `SLURM_JOB_GPUS` 物理卡号映射为逻辑 `CUDA_VISIBLE_DEVICES`、支持同卡多任务打包与
+  CPU-only 任务零 GPU 租约隔离，并支持在节点用户态 CUDA 驱动异常时开启 `"slurm_lease_gpu_monitor_only": true`
+  仅监控不派发 GPU 任务。历史只读 `slurm_job_id` 记录仍由 `LegacyExternalBackend` 兼容展示。
 
 ### HPC 节点 `nodes.json` 迁移步骤
 
@@ -224,21 +226,45 @@ python3 $sch cancel t0042
   "slurm_lease": true,
   "slurm_lease_node": "node001",
   "slurm_lease_partition": "cpu",
-  "slurm_lease_qos": "research",
+  "slurm_lease_qos": "normal",
   "slurm_lease_cpus_per_slot": 1,
-  "slurm_lease_max_total_cpus": 48,
-  "slurm_lease_max_jobs": 8,
+  "slurm_lease_max_total_cpus": 0,
+  "slurm_lease_max_lease_cpus": 96,
+  "slurm_lease_max_jobs": 10,
   "slurm_lease_chunk_cpus": 8,
-  "slurm_lease_idle_timeout_s": 180,
+  "slurm_lease_idle_timeout_s": 45,
   "slurm_lease_root": "~/scheduleurm_work/.slurm_leases",
   "remote_workspace_root": "/home/YOUR_USER/scheduleurm_work",
   "cpu_cores": 96,
+  "physical_cores": 96,
   "reserved_cpu_cores": 1,
   "ram_mb": 0,
   "max_vram_per_task": 0,
   "cpu_slot_accounting": true,
   "disable_auto_adopt": true,
   "capabilities": ["cpu"]
+},
+"hpc-node007": {
+  "host": "hpc-login",
+  "slurm_lease": true,
+  "slurm_lease_node": "node007",
+  "slurm_lease_partition": "gpu",
+  "slurm_lease_qos": "normal",
+  "slurm_lease_gpus_enabled": true,
+  "slurm_lease_gpu_gres": "gpu",
+  "slurm_lease_gpu_lease_cpus": 8,
+  "slurm_lease_gpu_vram_mb": 11264,
+  "slurm_lease_gpu_monitor_only": false,
+  "slurm_lease_max_lease_cpus": 32,
+  "slurm_lease_idle_timeout_s": 45,
+  "slurm_lease_root": "~/scheduleurm_work/.slurm_leases",
+  "remote_workspace_root": "/home/YOUR_USER/scheduleurm_work",
+  "cpu_cores": 32,
+  "physical_cores": 32,
+  "max_tasks_per_gpu": 4,
+  "cpu_slot_accounting": true,
+  "disable_auto_adopt": true,
+  "capabilities": ["cpu", "cuda", "torch_cuda", "jax_cuda"]
 }
 ```
 
@@ -404,9 +430,9 @@ python3 skill/test_regression.py
 
 ## 状态 / 范围
 
-- 实际在用：Linux / WSL2 + 远程 SSH GPU/CPU 节点 + Slurm Lease HPC CPU 节点 + Windows 10/11 x64 客户端，24/7 后台 watcher，每月几千个任务。
-- 测试过：NVIDIA GPU（3060/3080Ti/4060/A100）、Linux/WSL、Windows 10/11 x64 便携版、零 sudo Slurm CPU 租约池（`sbatch` + 共享 NFS）。
-- 暂未覆盖：macOS 原生、Slurm GPU 租约（`--gres=gpu`）、K8s/RayCluster 集成。
+- 实际在用：Linux / WSL2 + 远程 SSH GPU/CPU 节点 + Slurm Lease HPC CPU & GPU 节点 + Windows 10/11 x64 客户端，24/7 后台 watcher，每月几千个任务。
+- 测试过：NVIDIA GPU（2080Ti/3060/3080Ti/4060/A100）、Linux/WSL、Windows 10/11 x64 便携版、零 sudo Slurm CPU & GPU 租约池（`sbatch` + 共享 NFS）。
+- 暂未覆盖：macOS 原生、K8s/RayCluster 集成。
 - 不是目标：企业级多租户集群管理（按组公平性、计费等）。每台客户端维护各自队列，并在共享节点上通过 claims 或共享 Slurm 租约协同。
 
 ## 许可证

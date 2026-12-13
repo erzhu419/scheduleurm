@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from contextlib import contextmanager
+from dataclasses import replace
 from types import SimpleNamespace
 
 from skill.scheduler_commands import status
@@ -192,3 +193,18 @@ def test_cmd_status_readonly_skips_probe_and_mutation(capsys):
     assert not any(call[0] in {"update", "save"} for call in calls)
     lock_calls = [call for call in calls if call[0] == "lock"]
     assert lock_calls and lock_calls[0][1]["shared"] is True
+
+
+def test_status_labels_monitor_only_gpus_and_probe_errors(capsys):
+    args = SimpleNamespace(ids=[], readonly=False, lock_timeout=None, json=False, all=False)
+    nodes = [
+        {"name": "node007", "alive": True, "gpus": [], "monitor_gpus": [
+            {"idx": 2, "used_mb": 100, "total_mb": 1000, "free_mb": 900, "util_pct": 27},
+        ]},
+        {"name": "gpu2", "alive": True, "gpus": [], "gpu_probe_error": "NVML unavailable"},
+    ]
+    status.cmd_status(args, deps=replace(_status_deps([]), probe_all=lambda: nodes))
+    out = capsys.readouterr().out
+    assert "GPU2=100MB/1000MB" in out and "(GPU monitor only)" in out
+    assert "GPU probe failed" in out
+    assert not nodes[0]["gpus"]

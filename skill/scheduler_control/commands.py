@@ -48,6 +48,10 @@ def cmd_compact(args, *, deps: ControlCommandDeps) -> None:
                 age_days,
                 max_hot_terminal=max_hot_terminal,
             )
+            pending_count = stats.get("result_sync_backlog_count", 0)
+            if pending_count:
+                print(f"  pending_result_sync={pending_count} "
+                      f"store={deps.archive_file.with_suffix('.result_sync.sqlite3')}")
             if getattr(args, "dry_run", False) or stats["count"] <= 0:
                 action = "would archive" if getattr(args, "dry_run", False) else "archived"
                 print(
@@ -77,7 +81,7 @@ def cmd_compact(args, *, deps: ControlCommandDeps) -> None:
         f"extra: {stats['extra_count']}, "
         f"hot-terminal-excess: {stats['excess_count']}; "
         f"keep_terminal={max_hot_terminal}) "
-        f"to {deps.archive_file}"
+        f"history={deps.archive_file}"
     )
     print(
         f"  hot_queue_tasks: {before_tasks} -> {after_tasks}; "

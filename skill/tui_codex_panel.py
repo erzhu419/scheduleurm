@@ -115,15 +115,18 @@ def _has_ancestor_in(pid: int, target_pids: Set[int], max_hops: int = 8) -> bool
     return False
 
 
+_RUNNING_KINDS = ("desktop_turn", "desktop_child", "other")
+
+
 def _count_running_tasks_by_alias(
     accounts_root: Path,
     discovered: Sequence[Tuple[str, Path]],
     *,
     router: Any,
     scan_proc: bool = True,
-) -> Dict[str, int]:
-    """Count active running Codex tasks per account alias without double-counting."""
-    counts: Dict[str, int] = {alias: 0 for alias, _ in discovered}
+) -> Dict[str, Dict[str, int]]:
+    """Keep each live reservation, even when many turns share one Desktop PID."""
+    counts = {alias: dict.fromkeys(_RUNNING_KINDS, 0) for alias, _ in discovered}
     counted_pids: Set[int] = set()
 
     # 1. Authoritative source: live PID-tracked reservations from codex_routed_bin / router.
@@ -140,8 +143,10 @@ def _count_running_tasks_by_alias(
                 pid = 0
             if pid > 0 and _pid_is_live(pid):
                 counted_pids.add(pid)
-                if alias:
-                    counts[alias] = counts.get(alias, 0) + 1
+                if alias in counts:
+                    kind = rec.get("kind")
+                    # Older routers and CLI tasks have no reliable thread role.
+                    counts[alias][kind if kind in _RUNNING_KINDS else "other"] += 1
 
     if not scan_proc or os.name == "nt" or not hasattr(os, "getuid"):
         return counts
@@ -210,9 +215,9 @@ def _count_running_tasks_by_alias(
         except OSError:
             pass
         alias = home_to_alias.get(os.path.realpath(codex_home)) if codex_home else default_codex_alias
-        if alias:
+        if alias in counts:
             counted_pids.add(pid)
-            counts[alias] = counts.get(alias, 0) + 1
+            counts[alias]["other"] += 1
 
     return counts
 
@@ -301,7 +306,8 @@ def read_codex_panel_snapshot(
             "next_voucher_exp": next_v_exp,
             "next_voucher_str": _fmt_short_date(next_v_exp),
             "credits_balance": snap.credits_balance,
-            "running": int(running_counts.get(alias, 0)),
+            "running": sum(running_counts[alias].values()),
+            "running_by_kind": running_counts[alias],
             "error": snap.error,
         }
 
@@ -341,6 +347,10 @@ def read_codex_panel_snapshot(
         "auto_alias": auto_alias,
         "active_alias": active_alias,
         "total_running": sum(r["running"] for r in accounts),
+        "running_by_kind": {
+            kind: sum(r["running_by_kind"][kind] for r in accounts)
+            for kind in _RUNNING_KINDS
+        },
         "cache_age_s": cache_age_s,
         "needs_refresh": needs_refresh,
         "accounts": accounts,

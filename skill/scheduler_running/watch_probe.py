@@ -46,7 +46,10 @@ class WatchRunningProbes:
                 if task.get("status") == "running" and task.get("id") and (
                     should_probe or task["id"] in pending
                 ):
-                    by_node.setdefault(task.get("node"), []).append(task)
+                    # The lease backend already groups by login host and
+                    # root. Keep the batch intact for one task-probe RPC.
+                    key = "slurm_lease" if task.get("lease_id") else task.get("node")
+                    by_node.setdefault(key, []).append(task)
             if not by_node:
                 return
 
@@ -74,11 +77,15 @@ class WatchRunningProbes:
                         continue
                     with self._lock:
                         self._ready.update(observations)
-                    notify("watch_running_probe_node", {
-                        "node": node, "tasks": len(observations),
-                        "probe_s": round(probe_s, 3), "elapsed_s": round(elapsed_s, 3),
-                        "unknown": sum(record[2].get("state") == "unknown" for record in observations.values()),
-                    }, feishu_enabled=False)
+                    per_node = {}
+                    for record in observations.values():
+                        per_node.setdefault(record[0][0], []).append(record)
+                    for name, records in per_node.items():
+                        notify("watch_running_probe_node", {
+                            "node": name, "tasks": len(records),
+                            "probe_s": round(probe_s, 3), "elapsed_s": round(elapsed_s, 3),
+                            "unknown": sum(record[2].get("state") == "unknown" for record in records),
+                        }, feishu_enabled=False)
         except Exception as exc:
             notify("watch_running_probe_error", {"error": str(exc)[:200]}, feishu_enabled=False)
 

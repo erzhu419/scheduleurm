@@ -1,4 +1,4 @@
-# Scheduleurm 0.2.2
+# Scheduleurm 0.2.3
 
 Cross-platform release for **Linux / WSL** (wheel + sdist, Python 3.10+) and
 **Windows 10/11 x64** (self-contained portable ZIP bundle).
@@ -15,7 +15,7 @@ Cross-platform release for **Linux / WSL** (wheel + sdist, Python 3.10+) and
 - Account changes are serialized. A delayed refresh cannot undo the latest
   selection. Windows bundle tests cover the installed UI and in-place upgrades.
 
-The [account panel guide](https://github.com/erzhu419/scheduleurm/blob/v0.2.2/packaging/README.md#optional-account-panel)
+The [account panel guide](https://github.com/erzhu419/scheduleurm/blob/v0.2.3/packaging/README.md#optional-account-panel)
 describes configuration. The router is an optional external component.
 Ordinary scheduling works without WSL or an account.
 
@@ -24,13 +24,13 @@ Ordinary scheduling works without WSL or an account.
 ```bash
 python3 -m venv ~/.venvs/scheduleurm
 ~/.venvs/scheduleurm/bin/python -m pip install --upgrade \
-  'scheduleurm[mcp,tui] @ https://github.com/erzhu419/scheduleurm/releases/download/v0.2.2/scheduleurm-0.2.2-py3-none-any.whl'
+  'scheduleurm[mcp,tui] @ https://github.com/erzhu419/scheduleurm/releases/download/v0.2.3/scheduleurm-0.2.3-py3-none-any.whl'
 ~/.venvs/scheduleurm/bin/scheduleurm --version
 ```
 
 ## Install / Upgrade (Windows 10/11 x64)
 
-1. Download `Scheduleurm-0.2.2-Windows-x64.zip` from the assets below and
+1. Download `Scheduleurm-0.2.3-Windows-x64.zip` from the assets below and
    **extract the full ZIP**.
 2. If upgrading from an older Windows bundle,
    stop any running `start-watcher.cmd`, `open-tui.cmd`, or MCP server first.

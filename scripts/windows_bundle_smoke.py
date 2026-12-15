@@ -353,9 +353,21 @@ def _check_native_local_windows_launch(install_dir: Path) -> None:
         assert disp.returncode == 0, (
             f"dispatch failed rc={disp.returncode}:\nSTDOUT:\n{disp.stdout}\nSTDERR:\n{disp.stderr}"
         )
+        # hello.py writes its marker before it exits. Windows keeps the
+        # working directory locked until the child (including cmd.exe) exits.
+        # The launcher writes this record only after proc.wait().
+        queue = json.loads((install_dir / "state" / "queue.json").read_text(encoding="utf-8"))
+        log = Path(queue["tasks"][0]["log_path"])
         deadline = time.monotonic() + 20.0
-        while time.monotonic() < deadline and not marker.is_file():
-            time.sleep(0.25)
+        while True:
+            output = log.read_text(encoding="utf-8", errors="replace") if log.is_file() else ""
+            exit_record = re.search(r"scheduleurm child exit rc=(-?\d+) ", output)
+            if exit_record:
+                assert int(exit_record[1]) == 0, output[-1000:]
+                break
+            if time.monotonic() >= deadline:
+                raise AssertionError(f"Missing Windows child exit record in {log}: {output[-1000:]}")
+            time.sleep(0.1)
         assert marker.is_file() and marker.read_text(encoding="utf-8") == "LOCAL_WIN_OK", (
             f"Local Windows task did not write marker; dispatch stdout={disp.stdout!r} stderr={disp.stderr!r}"
         )

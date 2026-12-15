@@ -11,7 +11,7 @@ queue and algorithms.
 ```bash
 python3 -m venv ~/.venvs/scheduleurm
 ~/.venvs/scheduleurm/bin/python -m pip install \
-  'scheduleurm[mcp,tui] @ https://github.com/erzhu419/scheduleurm/releases/download/v0.2.1/scheduleurm-0.2.1-py3-none-any.whl'
+  'scheduleurm[mcp,tui] @ https://github.com/erzhu419/scheduleurm/releases/download/v0.2.2/scheduleurm-0.2.2-py3-none-any.whl'
 ~/.venvs/scheduleurm/bin/scheduleurm --help
 ```
 
@@ -19,7 +19,7 @@ Omit `[mcp,tui]` for the standard-library-only CLI.
 
 ### Windows 10/11 x64 (Portable Bundle)
 
-Download `Scheduleurm-0.2.1-Windows-x64.zip` from
+Download `Scheduleurm-0.2.2-Windows-x64.zip` from
 [GitHub Releases](https://github.com/erzhu419/scheduleurm/releases), extract the
 entire archive, and run `install.cmd`. It bundles an isolated Python runtime
 with `textual`, `mcp`, and `pywin32`, installs to `%LOCALAPPDATA%\Scheduleurm`
@@ -50,6 +50,31 @@ Installing the package does not start a watcher or modify services, credentials
 or existing task state. Queue, history and logs use `~/.claude/scheduler/` (or
 `SCHEDULEURM_STATE_DIR`). Run `watch` to enable automatic dispatch; retain your
 process manager for continuous operation.
+
+## Optional account panel
+
+Set `SCHEDULEURM_CODEX_ROUTER_PY` to the absolute path of a trusted,
+compatible `codex_account_router.py` used by your CLI. A native path loads
+the router locally. A Linux path starting with `/` on Windows delegates
+the panel to WSL with Python 3.10+ in the selected distribution.
+For example, from the Windows installation directory in PowerShell
+
+```powershell
+$env:SCHEDULEURM_CODEX_WSL_DISTRO = 'Ubuntu'
+$env:SCHEDULEURM_CODEX_ROUTER_PY = '/home/user/tools/codex_account_router.py'
+.\open-tui.cmd
+```
+
+Replace both values for your setup. Omit the distro to use the WSL default.
+If your CLI uses a custom pool, set `SCHEDULEURM_CODEX_WSL_ACCOUNTS_ROOT`
+to its absolute Linux path. The panel uses the distribution's default user.
+Without a router, the panel stays hidden and Scheduleurm works independently.
+
+Use `n` for node details, `b` to toggle the panel, `g` to cycle accounts and
+`G` for automatic routing. Manual priority takes effect at the next fresh
+CLI invocation. The router may fall back when quota is insufficient.
+Running jobs, thread-bound CLI resumes and independent pools keep their accounts.
+The external router and account files are not part of this distribution.
 
 ## MCP
 

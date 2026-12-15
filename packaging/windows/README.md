@@ -4,6 +4,11 @@
 
 ## 重要更新（@VERSION@）
 
+- **终端布局**。节点表按窗口宽度排布。四卡节点分行时，续行标明 GPU 编号。按 `n` 查看完整的 Slurm 和 GPU 信息，按 `b` 显示或隐藏账号面板。
+- **账号联动**。可连接 WSL 里的 CLI 路由器，面板分别统计受路由管理的 CLI 与独立任务。
+
+## 调度与安装功能
+
 - **Slurm Lease 零 sudo 调度后端（CPU + GPU 全支持）**：支持通过普通用户 Slurm 租约作业（`sbatch` + 共享 NFS 协调池）向 HPC **CPU 与 GPU 计算节点**派发任务。所有任务均运行在 Slurm 作业 cgroup/cpuset 中，**在 `squeue` / Slurm 中完全可见，不再产生脱离 Slurm 的影子任务**。GPU 节点支持 `--gres=gpu`、同卡多任务打包、CPU-only 任务零 GPU 租约隔离，以及在节点 CUDA 用户态驱动异常时开启 `slurm_lease_gpu_monitor_only: true` 仅监控不派发 GPU 任务。
 - **多端共享租约**：同一账号下的多个 Windows / Linux / WSL 客户端指向同一个共享 NFS `slurm_lease_root` 时，会自动复用已有 Slurm 租约并按 QoS 限额协同核算，空闲超时后自动释放 Slurm 作业。
 - **非阻塞 Watcher 探测、可靠退出码与 TUI 视图**：Watcher 并发采集节点与运行态，具备租约退出哨兵、容量等待不消耗重试次数、大队列 I/O 优化及原生 Windows CPU/GPU 轻量监控；TUI 节点栏实时展示 `Slurm idle=...`、`lease=...`、GPU 租约与 monitor-only 状态。
@@ -35,6 +40,23 @@
 节点配置更改后重新打开界面或重启 watcher。需要自动派发时，双击 `start-watcher.cmd` 并保留窗口；也可用 `.\scheduleurm.cmd dispatch` 手动派发。安装时不会启用开机自启。
 
 每台电脑各自保存队列、历史和日志。新装不会继承发送方的节点、SSH 配置或任务。结果目录自动回传及自动跨节点迁移默认关闭（可通过环境变量覆盖）。
+
+## 可选账号面板
+
+已在 WSL 使用账号路由器的用户，可以在 Windows 安装目录打开 PowerShell，按实际情况改好发行版名称和受信任的路由器路径后启动。
+
+```powershell
+$env:SCHEDULEURM_CODEX_WSL_DISTRO = 'Ubuntu'
+$env:SCHEDULEURM_CODEX_ROUTER_PY = '/home/user/tools/codex_account_router.py'
+.\open-tui.cmd
+```
+
+WSL 需要 Python 3.10 或更新版本，使用发行版的默认用户。省略第一行会选用默认发行版。
+如果 CLI 使用自定义账号目录，请把 `SCHEDULEURM_CODEX_WSL_ACCOUNTS_ROOT` 设为同一 Linux 绝对路径。
+未配置路由器时面板隐藏，普通调度无需安装 WSL。压缩包不含账号或路由器。
+
+点击账号或按 `g` 轮换，按 `G` 恢复自动。下一次新调用优先使用手选账号，额度不足时可由路由器回退。
+在跑任务、CLI 的 `resume` 和 `fork` 沿用原账号。标记为“独立”的任务由其启动程序选账号，不跟随面板切换。
 
 ## 可选 Codex / MCP 集成
 

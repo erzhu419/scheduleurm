@@ -13,6 +13,7 @@ Keys:
   R            → reverse sort direction
   p / P        → bump task priority up / down (only for queued tasks)
   l            → show current row's task-log tail
+  n / b        → full node details / toggle the Codex sidebar
   c            → copy current row's task id to clipboard (paste e.g. into `cancel`/`show`)
   ctrl+r       → force refresh now
   ctrl+c       → quit
@@ -21,6 +22,7 @@ Drag a column header to reorder columns; drag the visible │ separator to resiz
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import subprocess
@@ -31,6 +33,7 @@ from threading import Lock
 
 try:
     from textual import work
+    from rich.cells import cell_len, set_cell_size
     from rich.text import Text
     from textual.app import App, ComposeResult
     from textual.binding import Binding
@@ -369,6 +372,168 @@ def _node_summary_line(nodes):
     return "\n".join(lines)
 
 
+def _slurm_summary(node, *, idle_only=False):
+    idle = _int_or_default(node.get("slurm_idle_cpus"))
+    total = _int_or_default(node.get("slurm_total_cpus"))
+    cpus = f"{idle}/{total}T" if 0 <= idle <= total and total else "?"
+    parts = [f"Slurm idle {cpus}"]
+    if node.get("slurm_total_gpus"):
+        parts.append(f"GPU {node.get('slurm_idle_gpus', '?')}/{node['slurm_total_gpus']}")
+    if idle_only:
+        return "  ".join(parts)
+    count = int(node.get("slurm_lease_count") or 0)
+    lease = f"lease {count}"
+    if count:
+        lease += f"({node.get('slurm_lease_slots_used', 0)}/{node.get('slurm_lease_slots_total', 0)})"
+    parts.append(lease)
+    qos = node.get("slurm_qos") or ""
+    if node.get("slurm_qos_max_total_cpus"):
+        qos += f" {node.get('slurm_qos_cpus_used', 0)}/{node['slurm_qos_max_total_cpus']}"
+    if qos:
+        parts.append(qos)
+    return "  ".join(parts)
+
+
+def _gpu_slot(gpu=None, *, monitor=False, detailed=False, narrow=False):
+    """Fixed-width GPU blocks. Put units on the header, once per column."""
+    if gpu is None:
+        if narrow:
+            return "GPU freeGB util"
+        return "GPU free/total GB util" if not detailed else "GPU     used  free/total   mem     util"
+    index = str(gpu.get("idx", "?")) + ("*" if monitor else "")
+    used = _int_or_default(gpu.get("used_mb"), 0)
+    total = _int_or_default(gpu.get("total_mb"), 0)
+    free = sch._format_mem_gb(gpu.get("free_mb")).removesuffix("GB")
+    util = str(_int_or_default(gpu.get("util_pct"), 0))
+    if narrow:
+        return f"{index:>3} {free:>6} {util:>3}%"
+    pair = f"{free}/{sch._format_mem_gb(total).removesuffix('GB')}"
+    if detailed and gpu.get("util_pct_compute") is not None:
+        util += f"/{_int_or_default(gpu['util_pct_compute'], 0)}"
+    if detailed:
+        mem = round(100 * used / max(1, total))
+        return f"{index:>3}  {sch._format_mem_gb(used):>7} {pair:>11} {mem:>4}% {util:>7}%"
+    return f"{index:>3}  {pair:>11} {util:>4}%"
+
+
+def _node_overview(nodes, width, *, watcher="", stale=""):
+    """Use the actual left pane width, including changes after a sidebar toggle."""
+    ordered = sorted((n for n in nodes if _node_summary_visible(n)), key=_node_sort_key)
+    rows = []
+
+    def add(line, style=""):
+        row = Text(line.replace("\n", " ").replace("\r", " "), style=style)
+        row.truncate(max(1, width), overflow="ellipsis")
+        rows.append(row)
+
+    if watcher:
+        add(watcher, "bold yellow")
+    if not ordered:
+        add(_node_summary_line(nodes))
+        return Text("\n").join(rows)
+
+    name_w = max(11, *(cell_len(_node_display_name(n)) for n in ordered))
+    # Keep the age in the name column so crossing the stale threshold doesn't
+    # shift the table down and back up on each cache refresh.
+    title = f"node {stale}" if stale else "node"
+    header = f"{set_cell_size(title, name_w)} {'CPU free':>8} {'load':>5} {'RAM free':>8}"
+    room = width - len(header) - 3
+    detailed = room >= 2 * len(_gpu_slot(detailed=True)) + 2
+    narrow = room < 2 * len(_gpu_slot()) + 2
+    fmt = dict(detailed=detailed, narrow=narrow)
+    label = _gpu_slot(**fmt)
+    per_line = max(1, min(4, (room + 2) // (len(label) + 2)))
+    max_gpus = max(len(n.get("gpus") or n.get("monitor_gpus") or []) for n in ordered)
+    if max_gpus == 4 and per_line == 3:
+        per_line = 2  # Balance a four-card host as 2 + 2, including the header.
+    labels = "  ".join([label] * min(max_gpus, per_line))
+    add(header + " │ " + (labels or "resources"), "bold cyan")
+    if stale:
+        rows[-1].stylize("bold yellow", 0, name_w)
+    for n in ordered:
+        name = set_cell_size(_node_display_name(n) or "?", name_w)
+        if not n.get("alive"):
+            status = "WAIT" if n.get("probe_pending") else "DOWN"
+            add(f"{name} {status:>8}  {n.get('error') or '?'}", "yellow" if status == "WAIT" else "bold red")
+            continue
+        cpu = n.get("observed_free_cpu")
+        if cpu is None or n.get("slurm_lease_active") or n.get("os") == "windows":
+            cpu = n.get("free_cpu", "?")
+        cpu_pair = f"{cpu}/{n.get('total_cpu', '?')}"
+        load = n.get("observed_loadavg", n.get("loadavg"))
+        load_s = f"{load:.1f}" if isinstance(load, (float, int)) else "-"
+        if n.get("os") == "windows":
+            pct = n.get("windows_host_cpu_pct")
+            load_s = f"{pct}%" if pct is not None else "?"
+        ram = sch._format_mem_gb(n["free_ram_mb"]) if n.get("free_ram_mb") is not None else "-"
+        prefix = f"{name} {cpu_pair:>8} {load_s:>5} {ram:>8}"
+        if n.get("measurement_reservation_active"):
+            add(f"{name} RESERVED  {_node_tail_summary(n)}", "bold yellow")
+            continue
+        gpus = sorted(n.get("gpus") or n.get("monitor_gpus") or [],
+                      key=lambda g: _int_or_default(g.get("idx"), 999))
+        if not gpus and n.get("gpu_probe_error"):
+            add(prefix + " │ GPU probe failed", "bold yellow")
+            continue
+        monitor = bool(n.get("monitor_gpus") and not n.get("gpus"))
+        slurm = _slurm_summary(n, idle_only=bool(gpus)) if n.get("slurm_lease_active") else ""
+        notes = []
+        if n.get("host_cpu_load_pct") is not None:
+            notes.append(f"host {int(n['host_cpu_load_pct'])}%")
+        if monitor and n.get("os") == "windows":
+            notes.append(str(gpus[0].get("name") or "").removeprefix("NVIDIA "))
+        if monitor and len(gpus) <= per_line:
+            notes.append("* monitor only")
+        if n.get("active_claims"):
+            notes.append(f"claims {len(n['active_claims'])}")
+        # Keep Slurm's allocation counts out of continuation rows. The full
+        # logical CPU/GPU breakdown is always available in the 'n' view.
+        if slurm and len(gpus) <= per_line:
+            notes.insert(0, slurm)
+        slots = [_gpu_slot(g, monitor=monitor, **fmt) for g in gpus]
+        if not slots:
+            info = slurm or "  ".join(notes)
+            add(prefix + (" │ " + info if info else ""))
+            continue
+        for offset in range(0, len(slots), per_line):
+            left = prefix
+            if offset:
+                branch = "└─" if offset + per_line >= len(slots) else "├─"
+                indices = ", ".join(str(g.get("idx", "?")) for g in gpus[offset:offset + per_line])
+                label = f"  {branch} GPU {indices}"
+                if offset == per_line and monitor:
+                    label += "   * monitor only"
+                left = set_cell_size(label, len(header))
+            line = left + " │ " + "  ".join(slots[offset:offset + per_line])
+            if not offset:
+                for note in notes:
+                    if note and cell_len(line) + 2 + cell_len(note) <= width:
+                        line += "  " + note
+            add(line)
+            if offset:
+                rows[-1].stylize("dim cyan", 0, len(header))
+    return Text("\n").join(rows)
+
+
+class NodeSummary(Static):
+    """Reflow just the host rows on resize, leaving the task cursor alone."""
+    _snapshot = None
+
+    def show_nodes(self, nodes, watcher, stale):
+        self._snapshot = nodes, watcher, stale
+        self._reflow()
+
+    def on_resize(self):
+        self._reflow()
+
+    def _reflow(self):
+        if self._snapshot and self.content_size.width:
+            nodes, watcher, stale = self._snapshot
+            text = _node_overview(nodes, self.content_size.width, watcher=watcher, stale=stale)
+            if text != self.content:
+                self.update(text)
+
+
 def _watcher_status_line():
     watcher_state = Path(getattr(sch, "WATCHER_STATE", sch.STATE_DIR / ".watcher_state.json"))
     try:
@@ -487,10 +652,11 @@ class TaskLogScreen(ModalScreen):
         Binding("q", "close", "Close"),
     ]
 
-    def __init__(self, title: str, body: str):
+    def __init__(self, title: str, body: str, *, soft_wrap: bool = False):
         super().__init__()
         self._title = title
         self._body = body
+        self._soft_wrap = soft_wrap
 
     def compose(self) -> ComposeResult:
         yield Container(
@@ -499,7 +665,7 @@ class TaskLogScreen(ModalScreen):
                 self._body,
                 read_only=True,
                 show_line_numbers=False,
-                soft_wrap=False,
+                soft_wrap=self._soft_wrap,
                 id="task_log_body",
             ),
             id="task_log_dialog",
@@ -833,8 +999,11 @@ def _merge_fast_snapshot(previous: dict, fast: dict) -> dict:
 class SchedulerTUI(App):
     CSS = """
     Screen { layout: vertical; }
-    #top_bar { height: auto; width: 100%; align-vertical: middle; }
-    #node_summary { width: 1fr; height: auto; min-height: 3; padding: 0 1; color: $text-muted; }
+    #top_bar { height: auto; max-height: 56vh; width: 100%; overflow: hidden auto; }
+    #node_summary {
+        width: 1fr; height: auto; min-height: 3; padding: 0 1;
+        text-wrap: nowrap; text-overflow: ellipsis;
+    }
     #codex_panel {
         width: 44;
         height: auto;
@@ -860,6 +1029,8 @@ class SchedulerTUI(App):
         Binding("q", "set_filter('queued')", "Queued"),
         Binding("a", "set_filter('all')", "All"),
         Binding("f", "toggle_filter", "Filter"),
+        Binding("n", "node_details", "Nodes"),
+        Binding("b", "toggle_sidebar", "Sidebar"),
         Binding("1", "sort_by('id')", ""),
         Binding("2", "sort_by('status')", ""),
         Binding("3", "sort_by('node')", ""),
@@ -892,10 +1063,13 @@ class SchedulerTUI(App):
         self._probing = False
         self._fast_refreshing = False
         self._rendered_rows = {}
-        self._summary_text = None
+        self._sidebar_override = None
         self._codex_option_keys = []
         self._codex_row_widgets = {}
         self._codex_last_known = {}
+        self._codex_selection_revision = 0
+        self._codex_switching = False
+        self._codex_target = None
         self._codex_refreshing = False
         self._codex_last_auto_probe_at = 0.0
         self.column_order, self.column_widths = _load_tui_layout()
@@ -909,7 +1083,9 @@ class SchedulerTUI(App):
         # strings can include `[` `]` (e.g. ssh argv `['ssh', '-o', 'BatchMode=yes']`) which Rich
         # would otherwise parse as malformed markup and raise "Expected markup value".
         with Horizontal(id="top_bar"):
-            yield Static("(loading...)", id="node_summary", markup=False)
+            summary = NodeSummary("(loading...)", id="node_summary", markup=False)
+            summary.tooltip = "n  Node details   ·   * Monitor only   ·   T  Logical CPUs"
+            yield summary
             with Vertical(id="codex_panel", classes="hidden"):
                 with Horizontal(id="codex_header_row"):
                     yield Static("Codex 路由", id="codex_header")
@@ -1113,10 +1289,9 @@ class SchedulerTUI(App):
         )
 
     async def _do_fast_refresh(self, *, start_probe=False):
+        revision = self._codex_selection_revision
         snap = _fast_snapshot()
-        self._snap = _merge_fast_snapshot(self._snap, snap)
-        self._fast_refreshing = False
-        self.call_from_thread(self._render_from_cache)
+        self.call_from_thread(self._finish_snapshot, snap, revision, fast=True)
         if start_probe:
             self.call_from_thread(self._kick_probe)
 
@@ -1137,10 +1312,22 @@ class SchedulerTUI(App):
         self.run_worker(self._do_probe(), exclusive=False, thread=True, name="probe")
 
     async def _do_probe(self):
+        revision = self._codex_selection_revision
         snap = _probe_snapshot()
-        self._snap = snap
-        self._probing = False
-        self.call_from_thread(self._render_from_cache)
+        self.call_from_thread(self._finish_snapshot, snap, revision, fast=False)
+
+    def _finish_snapshot(self, snap, revision, *, fast):
+        # Serialize publication with clicks on the UI thread. A late probe
+        # must not roll back the highlighted account or the next 'g' target.
+        if revision != self._codex_selection_revision:
+            snap["codex"] = self._snap.get("codex")
+        if fast:
+            self._snap = _merge_fast_snapshot(self._snap, snap)
+            self._fast_refreshing = False
+        else:
+            self._snap = snap
+            self._probing = False
+        self._render_from_cache()
 
     def on_worker_state_changed(self, event):
         if event.worker.name == "probe" and event.state == WorkerState.ERROR:
@@ -1194,6 +1381,25 @@ class SchedulerTUI(App):
         self._kick_probe()
         self.action_refresh_codex_quotas(silent=True)
 
+    def action_node_details(self):
+        body = _node_summary_line(self._snap.get("nodes", []))
+        self.push_screen(TaskLogScreen("Node details   ·   Esc to close", body, soft_wrap=True))
+
+    def _size_sidebar(self, width=None):
+        panel = self.query_one("#codex_panel", Vertical)
+        visible = (self.size.width if width is None else width) >= 118
+        if self._sidebar_override is not None:
+            visible = self._sidebar_override
+        panel.set_class(not visible or not (self._snap.get("codex") or {}).get("available"), "hidden")
+
+    def on_resize(self, event):
+        if self.is_mounted:
+            self._size_sidebar(event.size.width)
+
+    def action_toggle_sidebar(self):
+        self._sidebar_override = self.query_one("#codex_panel", Vertical).has_class("hidden")
+        self._size_sidebar()
+
     def action_codex_auto(self):
         self._on_codex_option_clicked(None)
 
@@ -1207,6 +1413,8 @@ class SchedulerTUI(App):
             return
         order = [None, *aliases]
         cur = csnap.get("manual_alias") if csnap.get("mode") == "manual" else None
+        if self._codex_switching:
+            cur = self._codex_target
         try:
             next_target = order[(order.index(cur) + 1) % len(order)]
         except ValueError:
@@ -1217,25 +1425,44 @@ class SchedulerTUI(App):
         if codex_panel is None:
             self.notify("Codex 路由器模块不可用", severity="warning", timeout=2)
             return
+        self._codex_target = option_alias
+        if not self._codex_switching:
+            self._codex_switching = True
+            self._render_codex_panel()
+            self._switch_codex_account()
+
+    @work(group="codex-selection")
+    async def _switch_codex_account(self):
+        # Serialize writes even if WSL is starting up. A newer click supersedes
+        # pending selections without cancelling an in-progress router operation.
         try:
-            res = codex_panel.apply_codex_gear_selection(
-                option_alias,
-                mode="priority",
-                transition="next-gap",
-            )
-        except Exception as exc:
-            self.notify(f"切档失败: {exc}", severity="error", timeout=4)
-            return
-        if not res.get("ok"):
-            self.notify(f"切档失败: {res.get('error', 'unknown')}", severity="error", timeout=4)
-            return
-        self._snap["codex"] = _safe_codex_snapshot()
-        self._render_codex_panel()
+            while True:
+                option_alias = self._codex_target
+                try:
+                    res = await asyncio.to_thread(
+                        codex_panel.apply_codex_gear_selection, option_alias,
+                        mode="priority", transition="next-gap",
+                    )
+                    if not res.get("ok"):
+                        raise RuntimeError(res.get("error", "unknown"))
+                    snap = res.get("snapshot") or await asyncio.to_thread(_safe_codex_snapshot)
+                    if not snap.get("available") or snap.get("manual_alias") != option_alias:
+                        raise RuntimeError("未能确认账号选择，请刷新后检查")
+                    self._codex_selection_revision += 1
+                    self._snap["codex"] = snap
+                except Exception as exc:
+                    if self._codex_target == option_alias:
+                        self.notify(f"切档失败: {exc}", severity="error", timeout=4)
+                        return
+                if self._codex_target == option_alias:
+                    break
+        finally:
+            self._codex_switching = False
+            self._render_codex_panel()
         if option_alias is None:
-            self.notify("Codex → 自动档 (AUTO · 按规则平滑换档)", timeout=3)
+            self.notify("Codex 已恢复自动选号，运行中的任务继续", timeout=3)
         else:
-            label = res.get("email") or option_alias
-            self.notify(f"Codex → 手动档 {label} (gap平滑换档，不杀在跑任务)", timeout=3)
+            self.notify(f"新调用优先使用 {option_alias}，在跑任务、续跑和独立池保持原账号", timeout=3)
 
     def action_refresh_codex_quotas(self, *, silent: bool = False):
         if codex_panel is None or self._codex_refreshing:
@@ -1261,12 +1488,13 @@ class SchedulerTUI(App):
                 ok = bool(codex_panel.refresh_codex_quotas())
         except Exception:
             ok = False
+        revision = self._codex_selection_revision
         new_snap = _safe_codex_snapshot()
-        self.call_from_thread(self._finish_codex_quota_refresh, new_snap, ok)
+        self.call_from_thread(self._finish_codex_quota_refresh, new_snap, ok, revision)
 
-    def _finish_codex_quota_refresh(self, new_snap: dict, ok: bool):
+    def _finish_codex_quota_refresh(self, new_snap: dict, ok: bool, revision: int):
         self._codex_refreshing = False
-        if isinstance(new_snap, dict):
+        if revision == self._codex_selection_revision and isinstance(new_snap, dict):
             self._snap["codex"] = new_snap
         self._render_codex_panel()
         try:
@@ -1353,7 +1581,12 @@ class SchedulerTUI(App):
         kinds = data.get("running_by_kind") or {}
         turns = kinds.get("desktop_turn", 0)
         children = kinds.get("desktop_child", 0)
-        other = kinds.get("other", total - turns - children)
+        cli = kinds.get("cli", 0)
+        standalone = kinds.get("standalone", 0)
+        other = kinds.get("other", total - turns - children - cli - standalone)
+        if cli or standalone:
+            extra = f" 其他{other}" if other else ""
+            return f"对话{turns} 子代理{children} CLI{cli} 独立{standalone}{extra} 共{total}"
         return f"对话 {turns}  子代理 {children}  其他 {other}  合计 {total}"
 
     def _render_codex_panel(self):
@@ -1365,12 +1598,14 @@ class SchedulerTUI(App):
         if not isinstance(csnap, dict) or not csnap.get("available"):
             panel.add_class("hidden")
             return
-        panel.remove_class("hidden")
+        self._size_sidebar()
 
         is_manual = csnap.get("mode") == "manual"
         header = Text(no_wrap=True, overflow="ellipsis")
         header.append("Codex 路由 ", style="bold")
-        if is_manual:
+        if self._codex_switching:
+            header.append("[切换中]", style="bold yellow")
+        elif is_manual:
             header.append("[手动档]", style="bold green")
         else:
             header.append("[自动档]", style="bold cyan")
@@ -1412,16 +1647,21 @@ class SchedulerTUI(App):
         footer.append("\n")
         if is_manual:
             trans = str(override.get("transition") or "next-gap")
-            trans_lbl = "gap换档" if trans == "next-gap" else "静默换档"
+            trans_lbl = "新调用优先" if trans == "next-gap" else "空闲后切换"
+            if override.get("mode") == "strict":
+                trans_lbl = "新调用锁定"
             footer.append(trans_lbl, style="green")
             if override.get("until_redeem"):
                 footer.append("·领券回自动", style="cyan")
         else:
             footer.append("自动规则", style="cyan")
-        footer.append(" · 点击/g切档", style="dim")
+        footer.append(" · 续跑和独立池不切 · g切档", style="dim")
         footer_widget = self.query_one("#codex_footer", Static)
         footer_widget.update(footer)
-        footer_widget.tooltip = "其他包括命令行任务、旧版路由和类型未知的在途任务"
+        footer_widget.tooltip = (
+            "CLI 为经路由的命令行任务，独立为自行分配账号的 CLI，其他包括旧版路由和未知任务。\n"
+            "点击账号或按 g 切换，G 恢复自动。手动优先时，额度不足可使用其他可用账号。"
+        )
 
         # Auto-refresh missing or stale (>3m) quota cache in background (rate-limited >=30s)
         if (
@@ -1569,14 +1809,8 @@ class SchedulerTUI(App):
             hist = snap.get("hist", {})
             nodes = snap.get("nodes", [])
             stale = time.time() - snap.get("ts", 0) if snap.get("ts") else None
-            stale_tag = "" if stale is None or stale < 7 else f"  (snap {int(stale)}s old)"
-            watcher_line = _watcher_status_line()
-            summary = _node_summary_line(nodes) + stale_tag
-            if watcher_line:
-                summary = watcher_line + "\n" + summary
-            if summary != self._summary_text:
-                self.query_one("#node_summary", Static).update(summary)
-                self._summary_text = summary
+            stale_tag = "" if stale is None or stale < 7 else _fmt_min(stale)
+            self.query_one(NodeSummary).show_nodes(nodes, _watcher_status_line(), stale_tag)
             self._render_codex_panel()
             if "display_tasks" not in snap:
                 snap = _prepare_display_snapshot(snap)
@@ -1737,7 +1971,6 @@ class SchedulerTUI(App):
                           + f" sort={self.sort_key}{arrow} | {len(tasks)} tasks"
                           + (" probing..." if self._probing else ""))
         except Exception as e:
-            self._summary_text = None
             self.query_one("#node_summary", Static).update(f"render error: {e}")
 
 

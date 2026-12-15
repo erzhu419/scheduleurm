@@ -3,6 +3,9 @@ import base64
 from dataclasses import dataclass
 import json
 import os
+import subprocess
+import sys
+import threading
 import time
 from pathlib import Path
 
@@ -160,6 +163,74 @@ def _make_pool(tmp_path: Path) -> Path:
     return pool
 
 
+def test_selection_uses_cli_root_and_wsl_returns_only_display_fields(tmp_path, monkeypatch):
+    pool = _make_pool(tmp_path)
+    stub = _StubCodexRouter()
+    stub.resolve_effective_accounts_root = lambda root: (pool, True)
+    monkeypatch.setattr(cpanel, "load_codex_router", lambda *_: stub)
+    monkeypatch.setattr(cpanel, "_wsl_router", lambda _: None)
+    (pool / "_router_state" / "reservations.json").write_text(json.dumps({
+        "cli": dict(pid=os.getpid(), alias="acct-alpha", kind="cli"),
+        "turn": dict(pid=os.getpid(), alias="acct-beta", kind="desktop_turn"),
+    }))
+    result = cpanel._wsl_request("select", "/router.py", "/subset", {
+        "alias": "acct-beta", "mode": "priority", "transition": "next-gap",
+    })
+    snap = result["snapshot"]
+    assert snap["manual_alias"] == "acct-beta" and snap["accounts"][0]["running_by_kind"]["cli"] == 1
+    assert "CLI1" in tui.SchedulerTUI._codex_running_summary(snap)
+    assert "email" not in json.dumps(snap) and "accounts_root" not in snap
+    assert "note" not in snap["manual_override"]
+    assert cpanel._wsl_request("select", "/router.py", "/subset", {"alias": None})["mode"] == "auto"
+
+
+def test_wsl_panel_protocol_does_not_need_a_second_install(tmp_path, monkeypatch):
+    calls = []
+    run = subprocess.run
+    def simulate_wsl(cmd, **kwargs):
+        calls.append(cmd)
+        return run([sys.executable, *cmd[cmd.index("python3") + 1:]], cwd=tmp_path, **kwargs)
+
+    monkeypatch.setenv("SCHEDULEURM_CODEX_WSL_DISTRO", "Test Distro")
+    monkeypatch.setattr(cpanel.subprocess, "run", simulate_wsl)
+    missing = "/missing path/router.py"
+    result = cpanel._call_wsl("snapshot", missing, tmp_path)
+    assert not result["available"]
+    assert calls[0][1:4] == ["--distribution", "Test Distro", "--exec"]
+    assert json.loads(calls[0][-1])[1] == missing
+
+
+def test_fast_clicks_are_serialized_and_last_choice_wins(monkeypatch):
+    start, release = threading.Event(), threading.Event()
+    calls = []
+    def snapshot(alias):
+        return dict(available=True, manual_alias=alias, mode="manual" if alias else "auto",
+                    accounts=[dict(alias=a) for a in ("A", "B", "C")])
+    def select(alias, **kwargs):
+        calls.append(alias)
+        start.set()
+        assert release.wait(3)
+        return {"ok": True, "snapshot": snapshot(alias)}
+
+    monkeypatch.setattr(tui.codex_panel, "apply_codex_gear_selection", select)
+    monkeypatch.setattr(tui.SchedulerTUI, "on_mount", lambda app: None)
+    async def run():
+        app = tui.SchedulerTUI()
+        async with app.run_test(size=(133, 37)) as pilot:
+            app._snap["codex"] = snapshot(None)
+            app.action_cycle_codex_gear()
+            assert await asyncio.to_thread(start.wait, 2)
+            app.action_cycle_codex_gear()
+            app.action_cycle_codex_gear()
+            assert calls == ["A"] and app._codex_target == "C"
+            release.set()
+            await app.workers.wait_for_complete()
+            assert calls == ["A", "C"]
+            assert app._snap["codex"]["manual_alias"] == "C"
+            assert not app._codex_switching
+    asyncio.run(run())
+
+
 def test_codex_panel_reads_live_running_counts_and_switches_gears(tmp_path: Path, monkeypatch):
     pool = _make_pool(tmp_path)
     stub_router = _StubCodexRouter()
@@ -233,6 +304,12 @@ def test_codex_panel_reads_live_running_counts_and_switches_gears(tmp_path: Path
             assert app._snap["codex"]["manual_override"]["transition"] == "next-gap"
             assert app._codex_row_widgets["acct-alpha"].has_class("selected")
             assert not app._codex_row_widgets[None].has_class("selected")
+
+            for fast in (False, True):
+                app._finish_snapshot(dict(app._snap, codex=snap0), 0, fast=fast)
+                assert app._snap["codex"]["manual_alias"] == "acct-alpha"
+            app._finish_codex_quota_refresh(snap0, True, 0)
+            assert app._snap["codex"]["manual_alias"] == "acct-alpha"
 
             # Press 'g' -> cycles cleanly to next account (`acct-beta`)
             await pilot.press("g")

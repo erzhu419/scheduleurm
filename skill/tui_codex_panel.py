@@ -1,9 +1,8 @@
 """Codex multi-account status reader & smooth gear-shift switcher for `tui-top`.
 
 Designed to run completely non-blocking inside Textual's refresh loop:
-  - Normal 5s TUI ticks read only local JSON files (`quota_cache.json`,
-    `manual_override.json`, `reservations.json`, `active_account.json`) plus a
-    lightweight `/proc` check for live PIDs (<5ms, zero SSH, zero subprocesses).
+  - Normal ticks read cached JSON and check live PIDs in the router's OS.
+    Windows can explicitly delegate to a Linux router via wsl.exe.
   - Switching gear (`AUTO` or pinning an account) delegates directly to
     `codex_account_router.set_manual_override` / `clear_manual_override` with
     smooth `mode="priority", transition="next-gap"` (never kills running tasks
@@ -17,6 +16,8 @@ import datetime as dt
 import importlib.util
 import json
 import os
+import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
@@ -47,13 +48,45 @@ def load_codex_router(router_path: Optional[Path] = None) -> Any:
         return None
     mod = importlib.util.module_from_spec(spec)
     # Register in sys.modules before exec_module so @dataclass / typing resolution works cleanly.
-    import sys
-
     sys.modules[spec.name] = mod
     spec.loader.exec_module(mod)
     _ROUTER_MOD = mod
     _ROUTER_LOADED_PATH = target
     return mod
+
+
+def _effective_root(router: Any, accounts_root: Optional[Path]) -> Path:
+    requested = router.get_accounts_root(str(accounts_root) if accounts_root is not None else None)
+    resolve = getattr(router, "resolve_effective_accounts_root", None)
+    return resolve(requested)[0] if resolve else requested
+
+
+def _wsl_router(router_path: Optional[Path]) -> Optional[str]:
+    # Native paths keep the local plugin API. A Linux path explicitly opts
+    # Windows into the same filesystem locks and PID namespace as the CLI.
+    path = str(router_path or os.environ.get("SCHEDULEURM_CODEX_ROUTER_PY", ""))
+    return path if os.name == "nt" and path.startswith("/") and not path.startswith("//") else None
+
+
+def _call_wsl(operation: str, router: str, root: Optional[Path], **options) -> dict:
+    exe = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "wsl.exe"
+    cmd = [str(exe)]
+    distro = os.environ.get("SCHEDULEURM_CODEX_WSL_DISTRO")
+    if distro:
+        cmd.extend(["--distribution", distro])
+    pool = str(root or os.environ.get("SCHEDULEURM_CODEX_WSL_ACCOUNTS_ROOT", ""))
+    # Send the installed panel over stdin. No second Scheduleurm install,
+    # shared mount or shell expansion of paths and aliases is required.
+    request = json.dumps([operation, router, pool, options], ensure_ascii=True)
+    cmd.extend(["--exec", "python3", "-I", "-B", "-", request])
+    result = subprocess.run(
+        cmd, input=Path(__file__).read_bytes(), capture_output=True,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        timeout=90 if operation == "refresh" else 15,
+    )
+    if result.returncode:
+        raise RuntimeError("WSL Codex router unavailable. Check distro, Python and router path.")
+    return json.loads(result.stdout)
 
 
 def _read_json_quiet(path: Path, default: Any) -> Any:
@@ -115,7 +148,7 @@ def _has_ancestor_in(pid: int, target_pids: Set[int], max_hops: int = 8) -> bool
     return False
 
 
-_RUNNING_KINDS = ("desktop_turn", "desktop_child", "other")
+_RUNNING_KINDS = ("desktop_turn", "desktop_child", "cli", "standalone", "other")
 
 
 def _count_running_tasks_by_alias(
@@ -145,7 +178,7 @@ def _count_running_tasks_by_alias(
                 counted_pids.add(pid)
                 if alias in counts:
                     kind = rec.get("kind")
-                    # Older routers and CLI tasks have no reliable thread role.
+                    # Older routers have no reliable thread role.
                     counts[alias][kind if kind in _RUNNING_KINDS else "other"] += 1
 
     if not scan_proc or os.name == "nt" or not hasattr(os, "getuid"):
@@ -199,25 +232,30 @@ def _count_running_tasks_by_alias(
         # Only count real `codex exec` tasks — never idle `app-server` or helper daemons.
         if "exec" not in argv or "app-server" in argv or "codex-code-mode-host" in argv[0]:
             continue
-        if any("codex_routed_bin" in tok or "codex_account_router" in tok for tok in argv):
+        if any("codex_routed_bin" in tok or "codex_account_router" in tok for tok in argv[:2]):
             continue
-        if not _pid_is_live(pid) or _has_ancestor_in(pid, counted_pids):
+        if not _pid_is_live(pid):
             continue
 
-        # Resolve owning alias from CODEX_HOME env var (or default ~/.codex fallback).
+        # A batch pool starts separate CLI jobs, even if launched from a
+        # reserved Desktop turn. Those jobs do not follow global pin changes.
         codex_home = ""
+        standalone = False
         try:
             env_bytes = (entry / "environ").read_bytes()
             for kv in env_bytes.split(b"\0"):
                 if kv.startswith(b"CODEX_HOME="):
                     codex_home = kv[11:].decode("utf-8", errors="replace").strip()
-                    break
+                elif kv.startswith(b"CODEX_ROUTER_DISABLED="):
+                    standalone = kv.partition(b"=")[2].strip().lower() in (b"1", b"true", b"yes")
         except OSError:
             pass
+        if not standalone and _has_ancestor_in(pid, counted_pids):
+            continue
         alias = home_to_alias.get(os.path.realpath(codex_home)) if codex_home else default_codex_alias
         if alias in counts:
             counted_pids.add(pid)
-            counts[alias]["other"] += 1
+            counts[alias]["standalone" if standalone else "other"] += 1
 
     return counts
 
@@ -238,13 +276,15 @@ def read_codex_panel_snapshot(
     now: Optional[float] = None,
     scan_proc: bool = True,
 ) -> Dict[str, Any]:
-    """Read a fast, lock-free display snapshot for the TUI Codex account panel."""
+    """Read a display snapshot without live quota probes."""
+    if wsl := _wsl_router(router_path):
+        return _call_wsl("snapshot", wsl, accounts_root, now=now, scan_proc=scan_proc)
     t_now = time.time() if now is None else float(now)
     router = load_codex_router(router_path)
     if router is None:
         return {"available": False, "reason": "codex_account_router.py not found", "accounts": []}
 
-    root = router.get_accounts_root(str(accounts_root) if accounts_root is not None else None)
+    root = _effective_root(router, accounts_root)
     discovered = router.discover_accounts(root)
     if not discovered:
         return {"available": False, "reason": f"no accounts in {root}", "accounts": []}
@@ -370,10 +410,12 @@ def apply_codex_gear_selection(
     - `alias is None` -> AUTO mode (`clear_manual_override`).
     - `alias` set -> Manual gear (`set_manual_override(..., mode=mode, transition=transition)`).
     """
+    if wsl := _wsl_router(router_path):
+        return _call_wsl("select", wsl, accounts_root, alias=alias, mode=mode, transition=transition)
     router = load_codex_router(router_path)
     if router is None:
         return {"ok": False, "error": "codex_account_router.py not found"}
-    root = router.get_accounts_root(str(accounts_root) if accounts_root is not None else None)
+    root = _effective_root(router, accounts_root)
     if not alias:
         res = router.clear_manual_override(root)
         return {"ok": True, "mode": "auto", "alias": None, "result": res}
@@ -400,9 +442,41 @@ def refresh_codex_quotas(
     router_path: Optional[Path] = None,
 ) -> bool:
     """Force a live quota refresh into quota_cache.json (call strictly from a background thread!)."""
+    if wsl := _wsl_router(router_path):
+        return _call_wsl("refresh", wsl, accounts_root)["ok"]
     router = load_codex_router(router_path)
     if router is None:
         return False
-    root = router.get_accounts_root(str(accounts_root) if accounts_root is not None else None)
+    root = _effective_root(router, accounts_root)
     snaps = router.probe_all_accounts(root, use_cache=False)
     return bool(snaps)
+
+
+def _wsl_request(operation: str, router: str, pool: str, options: dict) -> dict:
+    """Run on Linux. Return display fields only, never raw router records."""
+    kwargs = dict(router_path=Path(router), accounts_root=Path(pool) if pool else None)
+    if operation == "refresh":
+        return {"ok": refresh_codex_quotas(**kwargs)}
+    if operation == "select":
+        result = apply_codex_gear_selection(**kwargs, **options)
+        if not result.get("ok"):
+            return {"ok": False, "error": "WSL router unavailable"}
+    elif operation != "snapshot":
+        raise ValueError("Unknown panel operation")
+    snap = read_codex_panel_snapshot(**kwargs, **(options if operation == "snapshot" else {}))
+    if not snap.get("available"):
+        return {"available": False, "accounts": [], "ok": False, "error": "WSL router unavailable"}
+    snap.pop("accounts_root", None)
+    override = snap.get("manual_override")
+    if override:
+        snap["manual_override"] = {k: override.get(k) for k in ("alias", "mode", "transition", "until_redeem")}
+    for row in snap["accounts"]:
+        row.pop("email", None)
+        row.pop("error", None)
+    if operation == "select":
+        return {"ok": True, "mode": snap["mode"], "alias": snap["manual_alias"], "snapshot": snap}
+    return snap
+
+
+if __name__ == "__main__":
+    print(json.dumps(_wsl_request(*json.loads(sys.argv[1])), ensure_ascii=True))

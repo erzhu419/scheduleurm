@@ -168,6 +168,63 @@ async def check_tui():
         assert "no nodes configured" in summary or "loading" in summary or "probe" in summary, summary
 asyncio.run(check_tui())
 
+# Drive the installed UI and panel against a local fixture, without WSL or a live account.
+from types import SimpleNamespace
+from textual.widgets import DataTable, TextArea
+import time
+
+async def check_panel():
+    pool = install_dir / "smoke-pool"
+    pool.mkdir()
+    reservation = pool / "reservations.json"
+    reservation.write_text(json.dumps({"job": dict(alias="alpha", pid=os.getpid(), kind="cli")}))
+    original = reservation.read_bytes()
+    pin = {}
+
+    def select(alias, *, mode, transition, **kwargs):
+        pin.update(alias=alias, mode=mode, transition=transition)
+        return pin.copy()
+
+    router = SimpleNamespace(
+        get_accounts_root=lambda _: pool, resolve_effective_accounts_root=lambda root: (root, False),
+        get_state_dir=lambda root: root, discover_accounts=lambda root: [(a, root / a) for a in ("alpha", "beta")],
+        get_manual_override=lambda root, now: pin.copy() or None,
+        set_manual_override=select, clear_manual_override=lambda root: pin.clear(),
+        _decode_auth_email=lambda path: (None, None), _available_vouchers=lambda snap, now: [],
+        score_accounts=lambda *args, **kwargs: [],
+        AccountSnapshot=lambda **kw: SimpleNamespace(**kw, primary_used_pct=1, secondary_used_pct=None,
+                                                   credits_balance=None, fetched_at=time.time()),
+    )
+    tui.codex_panel.load_codex_router = lambda *args, **kwargs: router
+    tui._watcher_status_line = lambda: ""
+    nodes = [dict(name=f"cpu{i}", alive=True, free_cpu=4, total_cpu=8) for i in range(12)]
+    nodes.append(dict(name="node007", alive=True, free_cpu=32, total_cpu=32, slurm_lease_active=True,
+                      slurm_idle_cpus=64, slurm_total_cpus=64, slurm_idle_gpus=4, slurm_total_gpus=4,
+                      monitor_gpus=[dict(idx=i, free_mb=11264, total_mb=11264) for i in range(4)]))
+    tui._fast_snapshot = tui._probe_snapshot = lambda: dict(
+        nodes=nodes, state={"tasks": []}, codex=tui._safe_codex_snapshot(), ts=time.time())
+    app = tui.SchedulerTUI()
+    async with app.run_test(size=(133, 37)) as pilot:
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert app.query_one("#codex_panel").region.width == 44
+        assert app.query_one(DataTable).region.height == 20
+        lines = app.query_one("#node_summary").content.plain.splitlines()
+        assert "node007" in lines[1] and "0*" in lines[1] and "1*" in lines[1]
+        assert "└─ GPU 2, 3" in lines[2] and "3*" in lines[2] and "Slurm" not in lines[2]
+        await pilot.press("n")
+        assert "Slurm idle=64/64 logical CPUs  gpu=4/4" in app.screen.query_one(TextArea).text
+        await pilot.press("escape", "g", "g")
+        await app.workers.wait_for_complete()
+        assert pin == dict(alias="beta", mode="priority", transition="next-gap")
+        assert app._codex_row_widgets["beta"].has_class("selected")
+        assert app._snap["codex"]["accounts"][0]["running_by_kind"]["cli"] == 1
+        await pilot.press("G")
+        await app.workers.wait_for_complete()
+        assert not pin and app._codex_row_widgets[None].has_class("selected")
+        assert reservation.read_bytes() == original
+asyncio.run(check_panel())
+
 # Verify 12-tool MCP stdio client via run.py --mcp
 async def check_mcp():
     from mcp import ClientSession, StdioServerParameters

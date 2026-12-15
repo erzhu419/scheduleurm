@@ -57,6 +57,8 @@ jobs:
           PYTHONPATH=. /tmp/scheduleurm-release-venv/bin/python -m pytest -q \
             skill/tests/test_public_node_config.py \
             skill/tests/test_scheduler_slurm_lease.py \
+            skill/tests/test_tui_codex_panel.py \
+            skill/tests/test_tui_layout.py \
             skill/tests/test_windows_compat.py
 
   build-windows:

@@ -5,7 +5,7 @@
 ## 重要更新（@VERSION@）
 
 - **终端布局**。节点表按窗口宽度排布。四卡节点分行时，续行标明 GPU 编号。按 `n` 查看完整的 Slurm 和 GPU 信息，按 `b` 显示或隐藏账号面板。
-- **账号联动**。可连接 WSL 里的 CLI 路由器，面板分别统计受路由管理的 CLI 与独立任务。
+- **Windows 原生账号面板**。无需 WSL、Node.js 或单独安装 Python。旧版 WSL 联动仍可选用。
 
 ## 调度与安装功能
 
@@ -43,6 +43,37 @@
 
 ## 可选账号面板
 
+### Windows 本机模式（默认）
+
+在安装目录双击 `codex-login.cmd`，输入账号别名，按官方 CLI 提示登录。再双击 `open-tui.cmd` 即可看到账号面板。
+
+在安装目录打开 PowerShell，先登录一个账号。把 `work` 换成自己的别名。别名限 1 至 14 个英文字母、数字、连字符或下划线，首位使用字母或数字。
+
+```powershell
+.\codex-route.cmd login work
+.\open-tui.cmd
+```
+
+登录使用官方 Windows CLI。已有原生 CLI 时自动复用，也可将 `SCHEDULEURM_CODEX_EXE` 设为可信的 `codex.exe` 绝对路径。
+缺少 CLI 时，首次登录会从 npm 官方仓库下载 Windows x64 版 0.177.3 并验证 SHA-512，约下载 158 MiB，安装时预留 650 MiB。
+普通调度和启动面板不会下载 CLI。登录和查询额度需要联网。未登录时面板隐藏。
+
+在另一个终端，使用同一安装目录里的 `codex-route.cmd` 发起任务。例如
+
+```powershell
+.\codex-route.cmd list
+.\codex-route.cmd exec "请总结本项目的 README"
+.\codex-route.cmd --batch exec "请检查本项目的文档链接"
+```
+
+- 每条命令启动一次调用。普通模式最多 8 路，超出的调用等空位。按 `g` 或点击账号切换新调用的优先账号，`G` 切回 AUTO。额度不足时可回退到可用账号。无法确认任何账号的额度时，新调用会退出并提示检查登录。
+- 多次使用不同别名登录即可添加账号。`--batch exec` 在按别名排列的前 3 个账号间分配任务，每个账号最多 8 路，与普通调用合计不超过每号 8 路。批量池独立选号，面板将它标为“独立”。
+- 在跑任务不迁移。运行 `.\codex-route.cmd resume <会话UUID>` 或 `fork <会话UUID>` 时按本机会话记录选择原账号。多个账号都有会话时请显式传入 UUID。
+- 运行 `.\codex-route.cmd logout work` 可退出空闲账号。原生账号目录为安装目录下的 `state\codex-accounts`，可用 `SCHEDULEURM_CODEX_ACCOUNTS_ROOT` 指定其他私有目录。请勿分享该目录。升级保留本机账号和队列。
+- 面板只管理通过本启动器发起的调用。已有的 `codex`、Desktop 和 WSL 会话继续使用各自配置。若以前配置过其他路由器，可在当前 PowerShell 运行 `Remove-Item Env:SCHEDULEURM_CODEX_ROUTER_PY -ErrorAction SilentlyContinue` 后重新打开界面，启用原生模式。
+
+### 连接已有的 WSL 账号池（可选）
+
 已在 WSL 使用账号路由器的用户，可以在 Windows 安装目录打开 PowerShell，按实际情况改好发行版名称和受信任的路由器路径后启动。
 
 ```powershell
@@ -53,7 +84,7 @@ $env:SCHEDULEURM_CODEX_ROUTER_PY = '/home/user/tools/codex_account_router.py'
 
 WSL 需要 Python 3.10 或更新版本，使用发行版的默认用户。省略第一行会选用默认发行版。
 如果 CLI 使用自定义账号目录，请把 `SCHEDULEURM_CODEX_WSL_ACCOUNTS_ROOT` 设为同一 Linux 绝对路径。
-未配置路由器时面板隐藏，普通调度无需安装 WSL。压缩包不含账号或路由器。
+这个模式仅控制该 WSL 路由器管理的 CLI。要使用 Windows 原生启动器，请先切回本机模式。
 
 点击账号或按 `g` 轮换，按 `G` 恢复自动。下一次新调用优先使用手选账号，额度不足时可由路由器回退。
 在跑任务、CLI 的 `resume` 和 `fork` 沿用原账号。标记为“独立”的任务由其启动程序选账号，不跟随面板切换。

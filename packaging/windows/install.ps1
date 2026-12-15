@@ -117,6 +117,7 @@ try {
         Write-Host "Installed Scheduleurm $ver to: $InstallDir"
     }
     Write-Host 'Open Scheduleurm from the Start menu or run open-tui.cmd.'
+    Write-Host 'Optional native account panel: run codex-login.cmd, then use codex-route.cmd for CLI tasks.'
     Write-Host 'Read README.md for node / Slurm lease configuration and starting the watcher.'
 } catch {
     Write-Error $_ -ErrorAction Continue

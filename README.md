@@ -56,7 +56,7 @@ Configure your cluster in `~/.claude/scheduler/nodes.json`, outside the reposito
 
 Requires: Python 3.10+, `nvidia-smi` on each GPU node, passwordless SSH for remotes, optional `systemd --user` for the watcher daemon.
 
-### Package / Release (`v0.2.3`)
+### Package / Release (`v0.3.0`)
 
 #### Linux / WSL (Python 3.10+)
 
@@ -65,7 +65,7 @@ Fresh install:
 ```bash
 python3 -m venv ~/.venvs/scheduleurm
 ~/.venvs/scheduleurm/bin/python -m pip install \
-  'scheduleurm[mcp,tui] @ https://github.com/erzhu419/scheduleurm/releases/download/v0.2.3/scheduleurm-0.2.3-py3-none-any.whl'
+  'scheduleurm[mcp,tui] @ https://github.com/erzhu419/scheduleurm/releases/download/v0.3.0/scheduleurm-0.3.0-py3-none-any.whl'
 ~/.venvs/scheduleurm/bin/scheduleurm --version
 ```
 
@@ -73,7 +73,7 @@ Upgrade an existing wheel install:
 
 ```bash
 ~/.venvs/scheduleurm/bin/python -m pip install --upgrade \
-  'scheduleurm[mcp,tui] @ https://github.com/erzhu419/scheduleurm/releases/download/v0.2.3/scheduleurm-0.2.3-py3-none-any.whl'
+  'scheduleurm[mcp,tui] @ https://github.com/erzhu419/scheduleurm/releases/download/v0.3.0/scheduleurm-0.3.0-py3-none-any.whl'
 ~/.venvs/scheduleurm/bin/scheduleurm --version
 # Restart your watcher so it loads the new version:
 systemctl --user restart scheduler   # or restart your manual `scheduleurm watch` process
@@ -87,7 +87,7 @@ systemctl --user restart scheduler   # or restart your manual `scheduleurm watch
 
 #### Windows 10/11 x64 (Portable ZIP Bundle — Fresh Install & In-Place Upgrade)
 
-1. Download `Scheduleurm-0.2.3-Windows-x64.zip` from
+1. Download `Scheduleurm-0.3.0-Windows-x64.zip` from
    [Releases](https://github.com/erzhu419/scheduleurm/releases) and **extract the
    entire ZIP** (do not run from inside the Explorer ZIP preview).
 2. **If upgrading** from an older Windows bundle (e.g. `0.1.0-win.4` or `0.2.0`), stop any
@@ -119,8 +119,10 @@ state. See the [package guide](packaging/README.md) and
 #### Terminal view and optional account routing
 
 `scheduleurm tui-top` adapts the node summary to the terminal. Press `n` for
-full resource details or `b` to toggle the account panel. For an existing
-Codex router, see the [Windows / WSL setup](packaging/README.md#optional-account-panel).
+full resource details or `b` to toggle the account panel. The Windows ZIP
+includes a native account router. From the install folder, run
+`.\codex-route.cmd login work` to enable the panel without WSL or Node.js.
+See the [account guide](packaging/README.md#optional-account-panel).
 Press `g` to cycle accounts or `G` to return to automatic routing.
 
 ### Repository / Claude Skill

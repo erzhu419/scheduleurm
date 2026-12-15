@@ -1,36 +1,41 @@
-# Scheduleurm 0.2.3
+# Scheduleurm 0.3.0
 
 Cross-platform release for **Linux / WSL** (wheel + sdist, Python 3.10+) and
 **Windows 10/11 x64** (self-contained portable ZIP bundle).
 
-## Highlights
+## Native Windows account routing
 
-- The node table in `tui-top` now uses the available width. Four-GPU hosts
-  group cards in two pairs when space is limited. Press `n` for full Slurm
-  allocation details and `b` to toggle the sidebar.
-- Windows can use the same optional WSL account router as the CLI. The
-  panel distinguishes routed CLI jobs from independent batch jobs. A manual
-  choice applies to new calls. Existing jobs and thread-bound CLI resumes
-  keep their original account. Use `g` to cycle accounts and `G` for AUTO.
-- Account changes are serialized. A delayed refresh cannot undo the latest
-  selection. Windows bundle tests cover the installed UI and in-place upgrades.
+The Windows ZIP includes a local Codex account router. No WSL, Node.js or
+separate Python installation is needed. Scheduling continues to work offline
+without signing in.
 
-The [account panel guide](https://github.com/erzhu419/scheduleurm/blob/v0.2.3/packaging/README.md#optional-account-panel)
-describes configuration. The router is an optional external component.
-Ordinary scheduling works without WSL or an account.
+1. Install the ZIP, then open `codex-login.cmd` in the installation directory.
+   Enter a short alias and follow the official CLI sign-in flow. Repeat for
+   additional profiles. If the CLI is missing, first login downloads the
+   official Windows x64 CLI 0.177.3 and checks its SHA-512 digest.
+2. Open `open-tui.cmd`. Click a profile or press `g` to switch and `G` for
+   AUTO. New calls follow your choice when quota permits. Running calls and
+   thread-bound CLI resumes keep their original profiles.
+3. Run tasks through `codex-route.cmd exec` (8 concurrent slots). For an
+   independent pool, use `codex-route.cmd --batch exec` for each task, with
+   up to 3 profiles and 8 concurrent calls per profile.
+
+Existing Desktop and global CLI settings stay unchanged. Explicit WSL routing
+is still available. See the [account panel guide](https://github.com/erzhu419/scheduleurm/blob/v0.3.0/packaging/README.md#optional-account-panel)
+or the [Windows guide in Chinese](https://github.com/erzhu419/scheduleurm/blob/v0.3.0/packaging/windows/README.md#可选账号面板).
 
 ## Install / Upgrade (Linux & WSL)
 
 ```bash
 python3 -m venv ~/.venvs/scheduleurm
 ~/.venvs/scheduleurm/bin/python -m pip install --upgrade \
-  'scheduleurm[mcp,tui] @ https://github.com/erzhu419/scheduleurm/releases/download/v0.2.3/scheduleurm-0.2.3-py3-none-any.whl'
+  'scheduleurm[mcp,tui] @ https://github.com/erzhu419/scheduleurm/releases/download/v0.3.0/scheduleurm-0.3.0-py3-none-any.whl'
 ~/.venvs/scheduleurm/bin/scheduleurm --version
 ```
 
 ## Install / Upgrade (Windows 10/11 x64)
 
-1. Download `Scheduleurm-0.2.3-Windows-x64.zip` from the assets below and
+1. Download `Scheduleurm-0.3.0-Windows-x64.zip` from the assets below and
    **extract the full ZIP**.
 2. If upgrading from an older Windows bundle,
    stop any running `start-watcher.cmd`, `open-tui.cmd`, or MCP server first.

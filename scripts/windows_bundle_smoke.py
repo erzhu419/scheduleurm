@@ -19,7 +19,8 @@ def _clean_env() -> dict[str, str]:
     return {
         k: v
         for k, v in os.environ.items()
-        if k not in ("PYTHONPATH", "SCHEDULER_PY") and not k.startswith("SCHEDULEURM_")
+        if k not in ("PYTHONPATH", "SCHEDULER_PY", "OPENAI_API_KEY")
+        and not k.startswith(("SCHEDULEURM_", "CODEX_"))
     }
 
 
@@ -90,6 +91,16 @@ sys.path.insert(0, str(pkg / "skill"))
 # Set isolated env pointing to install_dir/state just like run.py
 os.environ["SCHEDULEURM_STATE_DIR"] = str(install_dir / "state")
 os.environ["SCHEDULEURM_NODES_FILE"] = str(install_dir / "state" / "nodes.json")
+pool = install_dir / "smoke pool"
+fake = install_dir / "fake codex.py"
+os.environ["SCHEDULEURM_CODEX_ACCOUNTS_ROOT"] = str(pool)
+os.environ["SCHEDULEURM_CODEX_EXE"] = str(fake)
+
+def forbid_wsl(event, args):
+    if event == "subprocess.Popen" and Path(args[0] or "").name.lower() in {"wsl", "wsl.exe"}:
+        raise AssertionError("Unexpected WSL invocation")
+
+sys.addaudithook(forbid_wsl)
 
 import scheduler
 assert scheduler.NODES == {}, scheduler.NODES
@@ -168,34 +179,52 @@ async def check_tui():
         assert "no nodes configured" in summary or "loading" in summary or "probe" in summary, summary
 asyncio.run(check_tui())
 
-# Drive the installed UI and panel against a local fixture, without WSL or a live account.
-from types import SimpleNamespace
+# Exercise the installed command shim, native router and UI with an offline CLI.
 from textual.widgets import DataTable, TextArea
 import time
 
+fake.write_text('''
+import json, os, sys, time
+from pathlib import Path
+home = Path(os.environ["CODEX_HOME"])
+pool = Path(os.environ["SCHEDULEURM_CODEX_ACCOUNTS_ROOT"])
+assert home.parent.resolve() == pool.resolve()
+if "login" in sys.argv:
+    home.mkdir(exist_ok=True, parents=True)
+    (home / "auth.json").write_text("{}")
+elif "app-server" in sys.argv:
+    used = {"alpha": 7, "beta": 15, "gamma": 9}[home.name]
+    for line in sys.stdin:
+        msg = json.loads(line)
+        if msg["method"] == "initialized":
+            continue
+        result = {"initialize": {"userAgent": "fixture"},
+                  "account/rateLimits/read": {"ordinaryUsageAllowed": True,
+                                              "rateLimits": {"primary": {"usedPercent": used}}}}[msg["method"]]
+        print(json.dumps({"id": msg["id"], "result": result}), flush=True)
+elif "exec" in sys.argv:
+    if "hold" in sys.argv:
+        (pool / "started").touch()
+        deadline = time.monotonic() + 30
+        while not (pool / "release").exists():
+            assert time.monotonic() < deadline
+            time.sleep(0.05)
+    print(home.name)
+else:
+    raise AssertionError("Unknown mock command")
+''', encoding="utf-8")
+
+route = str(install_dir / "codex-route.cmd")
+def invoke(*args):
+    result = subprocess.run([route, *args], capture_output=True, text=True, timeout=20)
+    assert result.returncode == 0, (args, result.stderr)
+    return result.stdout.strip()
+
+for alias in ("alpha", "beta", "gamma"):
+    invoke("login", alias)
+assert tui.codex_panel.refresh_codex_quotas()
+
 async def check_panel():
-    pool = install_dir / "smoke-pool"
-    pool.mkdir()
-    reservation = pool / "reservations.json"
-    reservation.write_text(json.dumps({"job": dict(alias="alpha", pid=os.getpid(), kind="cli")}))
-    original = reservation.read_bytes()
-    pin = {}
-
-    def select(alias, *, mode, transition, **kwargs):
-        pin.update(alias=alias, mode=mode, transition=transition)
-        return pin.copy()
-
-    router = SimpleNamespace(
-        get_accounts_root=lambda _: pool, resolve_effective_accounts_root=lambda root: (root, False),
-        get_state_dir=lambda root: root, discover_accounts=lambda root: [(a, root / a) for a in ("alpha", "beta")],
-        get_manual_override=lambda root, now: pin.copy() or None,
-        set_manual_override=select, clear_manual_override=lambda root: pin.clear(),
-        _decode_auth_email=lambda path: (None, None), _available_vouchers=lambda snap, now: [],
-        score_accounts=lambda *args, **kwargs: [],
-        AccountSnapshot=lambda **kw: SimpleNamespace(**kw, primary_used_pct=1, secondary_used_pct=None,
-                                                   credits_balance=None, fetched_at=time.time()),
-    )
-    tui.codex_panel.load_codex_router = lambda *args, **kwargs: router
     tui._watcher_status_line = lambda: ""
     nodes = [dict(name=f"cpu{i}", alive=True, free_cpu=4, total_cpu=8) for i in range(12)]
     nodes.append(dict(name="node007", alive=True, free_cpu=32, total_cpu=32, slurm_lease_active=True,
@@ -214,15 +243,33 @@ async def check_panel():
         assert "└─ GPU 2, 3" in lines[2] and "3*" in lines[2] and "Slurm" not in lines[2]
         await pilot.press("n")
         assert "Slurm idle=64/64 logical CPUs  gpu=4/4" in app.screen.query_one(TextArea).text
-        await pilot.press("escape", "g", "g")
+        await pilot.press("escape", "G", "g")
         await app.workers.wait_for_complete()
-        assert pin == dict(alias="beta", mode="priority", transition="next-gap")
-        assert app._codex_row_widgets["beta"].has_class("selected")
-        assert app._snap["codex"]["accounts"][0]["running_by_kind"]["cli"] == 1
-        await pilot.press("G")
-        await app.workers.wait_for_complete()
-        assert not pin and app._codex_row_widgets[None].has_class("selected")
-        assert reservation.read_bytes() == original
+        snap = app._snap["codex"]
+        assert snap["manual_alias"] == "alpha" and snap["accounts"][0]["remaining_pct"] == 93
+        old = subprocess.Popen([route, "exec", "hold"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            deadline = time.monotonic() + 15
+            while not (pool / "started").is_file():
+                assert old.poll() is None and time.monotonic() < deadline
+                await asyncio.sleep(0.05)
+            await pilot.press("g")
+            await app.workers.wait_for_complete()
+            snap = app._snap["codex"]
+            assert snap["manual_alias"] == "beta" and app._codex_row_widgets["beta"].has_class("selected")
+            assert snap["accounts"][0]["running_by_kind"]["cli"] == 1
+            assert await asyncio.to_thread(invoke, "exec", "fresh") == "beta"
+            # Alpha is busy. Batch should pick the idle account with most quota
+            # even though the operator has chosen beta for normal calls.
+            assert await asyncio.to_thread(invoke, "--batch", "exec", "batch") == "gamma"
+            await pilot.press("G")
+            await app.workers.wait_for_complete()
+            assert app._codex_row_widgets[None].has_class("selected") and old.poll() is None
+        finally:
+            (pool / "release").touch()
+            out, err = old.communicate(timeout=10)
+        assert old.returncode == 0 and out.strip() == "alpha", (out, err)
+        assert tui._safe_codex_snapshot()["total_running"] == 0
 asyncio.run(check_panel())
 
 # Verify 12-tool MCP stdio client via run.py --mcp
@@ -441,7 +488,7 @@ def main() -> None:
         _check_inplace_upgrade(extract_dir, args.expected_version)
 
     print(
-        f"Windows x64 bundle smoke ({zip_path.name}): fresh install, CLI, TUI headless, "
+        f"Windows x64 bundle smoke ({zip_path.name}): fresh install, CLI, TUI, native account switching, "
         "12-tool MCP, Slurm lease >32KB stdin streaming, native local launch, and in-place upgrade PASSED"
     )
 

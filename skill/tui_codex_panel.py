@@ -37,6 +37,9 @@ def load_codex_router(router_path: Optional[Path] = None) -> Any:
     global _ROUTER_MOD, _ROUTER_LOADED_PATH
     raw = router_path if router_path is not None else (os.environ.get("SCHEDULEURM_CODEX_ROUTER_PY") or DEFAULT_ROUTER_PATH)
     if not raw:
+        if os.name == "nt":
+            from scheduler_windows import codex_router
+            return codex_router
         return None
     target = Path(raw)
     if _ROUTER_MOD is not None and _ROUTER_LOADED_PATH == target:
@@ -172,6 +175,8 @@ def _count_running_tasks_by_alias(
             alias = str(rec.get("alias") or "").strip()
             try:
                 pid = int(rec.get("pid") or 0)
+                if getattr(router, "NATIVE_WINDOWS", False) and rec.get("child_pid") and not _pid_is_live(pid):
+                    pid = int(rec["child_pid"])
             except (TypeError, ValueError):
                 pid = 0
             if pid > 0 and _pid_is_live(pid):
@@ -181,7 +186,7 @@ def _count_running_tasks_by_alias(
                     # Older routers have no reliable thread role.
                     counts[alias][kind if kind in _RUNNING_KINDS else "other"] += 1
 
-    if not scan_proc or os.name == "nt" or not hasattr(os, "getuid"):
+    if not scan_proc or os.name == "nt" or getattr(router, "NATIVE_WINDOWS", False) or not hasattr(os, "getuid"):
         return counts
 
     # 2. Supplementary scan: detect any unrouted `codex exec` subprocess whose lineage
@@ -315,7 +320,8 @@ def read_codex_panel_snapshot(
                 snap = router.AccountSnapshot.from_dict(cached)
             except Exception:
                 snap = None
-        email, _ = router._decode_auth_email(home / "auth.json")
+        # The Windows launcher uses aliases only. It never reads auth tokens.
+        email, _ = router._decode_auth_email(home / "auth.json") if hasattr(router, "_decode_auth_email") else (None, None)
         if snap is None:
             snap = router.AccountSnapshot(
                 alias=alias,
@@ -380,6 +386,7 @@ def read_codex_panel_snapshot(
     needs_refresh = bool(missing_any or cache_age_s is None or cache_age_s > 120.0)
     return {
         "available": True,
+        "native_windows": getattr(router, "NATIVE_WINDOWS", False),
         "accounts_root": str(root),
         "mode": "manual" if override else "auto",
         "manual_override": override,

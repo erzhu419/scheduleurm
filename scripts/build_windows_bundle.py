@@ -155,6 +155,8 @@ def build_bundle(
         _copy_template_text(templates / "install.ps1", stage / "install.ps1", crlf=True)
         _copy_template_text(templates / "README.md", stage / "README.md", replacements=replacements, crlf=True)
         _copy_template_text(templates / "app" / "open-tui.cmd", app_dir / "open-tui.cmd", crlf=True)
+        _copy_template_text(templates / "app" / "codex-route.cmd", app_dir / "codex-route.cmd", crlf=True)
+        _copy_template_text(templates / "app" / "codex-login.cmd", app_dir / "codex-login.cmd", crlf=True)
         _copy_template_text(templates / "app" / "scheduleurm.cmd", app_dir / "scheduleurm.cmd", crlf=True)
         _copy_template_text(templates / "app" / "start-watcher.cmd", app_dir / "start-watcher.cmd", crlf=True)
         _copy_template_text(templates / "app" / "run.py", app_dir / "run.py", crlf=False)

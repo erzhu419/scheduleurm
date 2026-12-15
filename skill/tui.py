@@ -1602,7 +1602,7 @@ class SchedulerTUI(App):
 
         is_manual = csnap.get("mode") == "manual"
         header = Text(no_wrap=True, overflow="ellipsis")
-        header.append("Codex 路由 ", style="bold")
+        header.append("Codex Windows " if csnap.get("native_windows") else "Codex 路由 ", style="bold")
         if self._codex_switching:
             header.append("[切换中]", style="bold yellow")
         elif is_manual:

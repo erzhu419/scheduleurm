@@ -8,6 +8,11 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 try:
+    from scheduler_slurm_lease.profiles import apply_gpu_profile
+except ModuleNotFoundError:
+    from ..scheduler_slurm_lease.profiles import apply_gpu_profile
+
+try:
     from scheduler_result.bulk_conflicts import bulk_submit_result_conflict_message
     from scheduler_cpu.batch_submit_spec import (
         CpuBatchSubmitDeps,
@@ -394,6 +399,7 @@ def build_bulk_submit_task(
         "current_pcpu": 0.0,
         "resume_from": None,
     }
+    apply_gpu_profile(task)
     deps.seed_pending_eta_from_history(
         {"tasks": [task]},
         runtime_history_cache=runtime_history,

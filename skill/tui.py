@@ -53,6 +53,7 @@ try:
 except Exception:
     codex_panel = None
 from scheduler_probe.processes import DEFAULT_PROBE_UNKNOWN_WARN_S, external_display_tasks  # noqa: E402
+from scheduler_node.reporting import display_gpus, gpu_monitor_label, gpu_util_text  # noqa: E402
 from scheduler_watch.watcher_state import pid_cmdline_is_watcher  # noqa: E402
 
 _SCHED_SOURCE = Path(getattr(sch, "__file__", Path(__file__).with_name("scheduler.py"))).resolve()
@@ -308,6 +309,18 @@ def _node_tail_summary(n):
     )
 
 
+def _display_gpus_for_node(n):
+    """Return (gpus, any_monitor_only, schedulable_indices) for display rows.
+
+    Preserves full physical GPU telemetry (e.g. all 4 cards on a Slurm GPU node)
+    even when Slurm only exposes a subset of cards as dispatchable in ``gpus``.
+    """
+    sched_idxs = {_int_or_default(g.get("idx"), -1) for g in n.get("gpus") or []}
+    cards = display_gpus(n)
+    any_monitor = any(_int_or_default(g.get("idx"), -1) not in sched_idxs for g in cards)
+    return cards, any_monitor, sched_idxs
+
+
 def _node_summary_line(nodes):
     if not nodes:
         return "(no nodes configured)" if not _configured_probe_names() else "(probe pending...)"
@@ -315,8 +328,10 @@ def _node_summary_line(nodes):
     if not ordered:
         return "(no visible nodes)"
     name_w = max(11, *(len(_node_display_name(n)) for n in ordered))
+    has_avg = any((n.get("process_snapshot") or {}).get("gpu_util_10s") for n in ordered)
+    avg_label = "  10s avg" if has_avg else ""
     lines = [
-        f"{'node':<{name_w}} {'gpu':<5} {'used/total':>13} {'free':>9} {'mem':>5} {'util':>9}  resources"
+        f"{'node':<{name_w}} {'gpu':<5} {'used/total':>13} {'free':>9} {'mem':>5} {'util':>9}{avg_label}  resources"
     ]
     for n in ordered:
         name = _node_display_name(n) or "?"
@@ -330,11 +345,9 @@ def _node_summary_line(nodes):
             )
             continue
         tail = _node_tail_summary(n)
-        gpus = sorted(n.get("gpus") or n.get("monitor_gpus") or [],
-                      key=lambda g: _int_or_default(g.get("idx"), 999))
-        monitor_only = bool(n.get("monitor_gpus") and not n.get("gpus"))
+        gpus, monitor_only, _sched_idxs = _display_gpus_for_node(n)
         if monitor_only:
-            tail = f"GPU monitor only  {tail}"
+            tail = f"GPU {gpu_monitor_label(n)}  {tail}"
         if not gpus:
             if n.get("gpu_probe_error"):
                 lines.append(f"{name:<{name_w}} {'GPU!':<5} {'GPU probe failed':<39}  {tail}".rstrip())
@@ -352,10 +365,10 @@ def _node_summary_line(nodes):
             total_mb = _int_or_default(g.get("total_mb"), 0)
             free_mb = _int_or_default(g.get("free_mb"), 0)
             mem_pct = int(round(used_mb * 100 / max(total_mb, 1)))
-            util = f"{_int_or_default(g.get('util_pct'), 0)}%"
-            cu = g.get("util_pct_compute")
-            if cu is not None:
-                util = f"{_int_or_default(g.get('util_pct'), 0)}/{_int_or_default(cu, 0)}%"
+            util = gpu_util_text(g, recent=False, compute=True)
+            avg = ""
+            if has_avg:
+                avg = f"{gpu_util_text(g):>9}" if g.get("util_10s") is not None else f"{'--':>9}"
             line_name = name if i == 0 else ""
             line_tail = tail if i == 0 else ""
             if monitor_only and n.get("os") == "windows":
@@ -367,7 +380,7 @@ def _node_summary_line(nodes):
             lines.append(
                 f"{line_name:<{name_w}} {gpu_label:<5} "
                 f"{used_total:>13} {sch._format_mem_gb(free_mb):>9} "
-                f"{str(mem_pct) + '%':>5} {util:>9}  {line_tail}".rstrip()
+                f"{str(mem_pct) + '%':>5} {util:>9}{avg}  {line_tail}".rstrip()
             )
     return "\n".join(lines)
 
@@ -404,16 +417,14 @@ def _gpu_slot(gpu=None, *, monitor=False, detailed=False, narrow=False):
     used = _int_or_default(gpu.get("used_mb"), 0)
     total = _int_or_default(gpu.get("total_mb"), 0)
     free = sch._format_mem_gb(gpu.get("free_mb")).removesuffix("GB")
-    util = str(_int_or_default(gpu.get("util_pct"), 0))
+    util = gpu_util_text(gpu, compute=detailed)
     if narrow:
-        return f"{index:>3} {free:>6} {util:>3}%"
+        return f"{index:>3} {free:>6} {util:>4}"
     pair = f"{free}/{sch._format_mem_gb(total).removesuffix('GB')}"
-    if detailed and gpu.get("util_pct_compute") is not None:
-        util += f"/{_int_or_default(gpu['util_pct_compute'], 0)}"
     if detailed:
         mem = round(100 * used / max(1, total))
-        return f"{index:>3}  {sch._format_mem_gb(used):>7} {pair:>11} {mem:>4}% {util:>7}%"
-    return f"{index:>3}  {pair:>11} {util:>4}%"
+        return f"{index:>3}  {sch._format_mem_gb(used):>7} {pair:>11} {mem:>4}% {util:>8}"
+    return f"{index:>3}  {pair:>11} {util:>5}"
 
 
 def _node_overview(nodes, width, *, watcher="", stale=""):
@@ -443,7 +454,7 @@ def _node_overview(nodes, width, *, watcher="", stale=""):
     fmt = dict(detailed=detailed, narrow=narrow)
     label = _gpu_slot(**fmt)
     per_line = max(1, min(4, (room + 2) // (len(label) + 2)))
-    max_gpus = max(len(n.get("gpus") or n.get("monitor_gpus") or []) for n in ordered)
+    max_gpus = max(len(_display_gpus_for_node(n)[0]) for n in ordered)
     if max_gpus == 4 and per_line == 3:
         per_line = 2  # Balance a four-card host as 2 + 2, including the header.
     labels = "  ".join([label] * min(max_gpus, per_line))
@@ -470,12 +481,10 @@ def _node_overview(nodes, width, *, watcher="", stale=""):
         if n.get("measurement_reservation_active"):
             add(f"{name} RESERVED  {_node_tail_summary(n)}", "bold yellow")
             continue
-        gpus = sorted(n.get("gpus") or n.get("monitor_gpus") or [],
-                      key=lambda g: _int_or_default(g.get("idx"), 999))
+        gpus, monitor, sched_idxs = _display_gpus_for_node(n)
         if not gpus and n.get("gpu_probe_error"):
             add(prefix + " │ GPU probe failed", "bold yellow")
             continue
-        monitor = bool(n.get("monitor_gpus") and not n.get("gpus"))
         slurm = _slurm_summary(n, idle_only=bool(gpus)) if n.get("slurm_lease_active") else ""
         notes = []
         if n.get("host_cpu_load_pct") is not None:
@@ -483,14 +492,21 @@ def _node_overview(nodes, width, *, watcher="", stale=""):
         if monitor and n.get("os") == "windows":
             notes.append(str(gpus[0].get("name") or "").removeprefix("NVIDIA "))
         if monitor and len(gpus) <= per_line:
-            notes.append("* monitor only")
+            notes.append(f"* {gpu_monitor_label(n)}")
         if n.get("active_claims"):
             notes.append(f"claims {len(n['active_claims'])}")
         # Keep Slurm's allocation counts out of continuation rows. The full
         # logical CPU/GPU breakdown is always available in the 'n' view.
         if slurm and len(gpus) <= per_line:
             notes.insert(0, slurm)
-        slots = [_gpu_slot(g, monitor=monitor, **fmt) for g in gpus]
+        slots = [
+            _gpu_slot(
+                g,
+                monitor=(monitor and _int_or_default(g.get("idx"), -1) not in sched_idxs),
+                **fmt,
+            )
+            for g in gpus
+        ]
         if not slots:
             info = slurm or "  ".join(notes)
             add(prefix + (" │ " + info if info else ""))
@@ -502,7 +518,7 @@ def _node_overview(nodes, width, *, watcher="", stale=""):
                 indices = ", ".join(str(g.get("idx", "?")) for g in gpus[offset:offset + per_line])
                 label = f"  {branch} GPU {indices}"
                 if offset == per_line and monitor:
-                    label += "   * monitor only"
+                    label += f"   * {gpu_monitor_label(n)}"
                 left = set_cell_size(label, len(header))
             line = left + " │ " + "  ".join(slots[offset:offset + per_line])
             if not offset:
@@ -1383,6 +1399,8 @@ class SchedulerTUI(App):
 
     def action_node_details(self):
         body = _node_summary_line(self._snap.get("nodes", []))
+        if "10s avg" in body:
+            body += "\n\nOverview util uses the 10s average when available, otherwise the short sample. -- = unavailable."
         self.push_screen(TaskLogScreen("Node details   ·   Esc to close", body, soft_wrap=True))
 
     def _size_sidebar(self, width=None):

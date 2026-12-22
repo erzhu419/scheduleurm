@@ -89,6 +89,13 @@ def test_parse_probe_output_uses_memavailable_first_caps_declared_ram_and_averag
     assert result["gpus"][1]["util_pct"] == 46
 
 
+def test_short_nonzero_gpu_pulse_is_visible_without_changing_saturation_input():
+    out = _sample_output().replace("23000, 10", "23000, 0").replace("0, 40", "0, 1").replace("0, 70", "0, 0")
+    first = parse_probe_output("gpu", {}, out, deps=_deps())["gpus"][0]
+    assert first["util_pct"] == 0
+    assert first["util_short_pct"] == 1 / 3
+
+
 def test_hpc_individual_probe_budgets_physical_cores_not_smt_threads():
     for idx in range(1, 7):
         name = f"node{idx:03d}"

@@ -387,3 +387,35 @@ def test_terminal_diagnostics_snapshot_passes_remaining_wall_budget_to_batch():
 
     assert len(seen_timeouts) == 1
     assert 0.0 < seen_timeouts[0] <= 0.25
+
+
+def test_terminal_diagnostics_snapshot_propagates_probe_exit_code_to_diagnose_terminal():
+    seen = []
+
+    @contextmanager
+    def state_lock(**_kwargs):
+        yield
+
+    def diagnose(task):
+        seen.append((task["id"], task.get("exit_code"), task.get("finished_at")))
+        return {"is_crash": True, "reason": "full_log_err_pattern: CUDA out of memory"}
+
+    out = terminal_diagnostics_snapshot_outside_lock(
+        {"t1": {"state": "dead", "exit_code": 1, "terminal_ok": False, "backend_finished_at": 950.0}},
+        {"t1"},
+        "unit",
+        deps=TerminalDiagnosticsSnapshotDeps(
+            state_lock=state_lock,
+            load_state=lambda: {
+                "tasks": [{"id": "t1", "status": "running", "node": "node007", "started_at": 100.0}]
+            },
+            scan_completed_log_for_crash=lambda task: (False, ""),
+            diagnose_terminal=diagnose,
+            discover_result_artifacts=lambda task, include_log=True: [],
+            notify=lambda *args, **kwargs: None,
+            now=lambda: 1000.0,
+        ),
+    )
+
+    assert seen == [("t1", 1, 950.0)]
+    assert out["t1"]["diagnosis"]["reason"] == "full_log_err_pattern: CUDA out of memory"

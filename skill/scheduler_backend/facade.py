@@ -159,7 +159,9 @@ def build_slurm_lease_backend_deps(namespace: Mapping[str, Any]) -> SlurmLeaseBa
     """Build SlurmLeaseBackend runtime deps from scheduler.py's compatibility namespace."""
     time_mod = _ns(namespace, "time")
     return SlurmLeaseBackendDeps(
+        load_probe_cache=namespace.get("_load_node_probe_cache"),
         node_configs=_ns(namespace, "NODES"),
+        vram_margin_mb=_ns(namespace, "VRAM_MARGIN_MB"),
         remote_path_for_node=_ns(namespace, "_remote_path_for_node"),
         apply_node_cmd_rewrites=_ns(namespace, "_apply_node_cmd_rewrites"),
         rewrite_command_paths_for_node=_ns(namespace, "_rewrite_command_paths_for_node"),

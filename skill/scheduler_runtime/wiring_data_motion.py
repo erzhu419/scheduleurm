@@ -205,4 +205,7 @@ def build_result_sync_executor_deps(namespace: Mapping[str, Any]) -> ResultSyncE
         rsync_path_for_node=_ns(namespace, "_rsync_path_for_node"),
         ssh_target_for_node=_ns(namespace, "_ssh_target_for_node"),
         result_sync_timeout_s=_ns(namespace, "RESULT_SYNC_TIMEOUT_S"),
+        exclude_patterns=tuple(namespace.get("RESULT_SYNC_EXCLUDE_PATTERNS") or ()),
+        min_free_gb=float(namespace.get("RESULT_SYNC_MIN_FREE_GB", 0.0) or 0.0),
+        host_check_paths=tuple(namespace.get("RESULT_SYNC_HOST_CHECK_PATHS") or ()),
     )

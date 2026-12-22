@@ -90,6 +90,10 @@ def build_result_sync_runtime_exports(namespace: dict[str, Any]) -> dict[str, An
                 getpid=_ns(namespace, "os").getpid,
                 pid_alive=_ns(namespace, "_pid_alive_local"),
                 archive_file=namespace.get("ARCHIVE_FILE"),
+                result_sync_min_free_gb=float(namespace.get("RESULT_SYNC_MIN_FREE_GB", 0.0) or 0.0),
+                result_sync_host_check_paths=tuple(
+                    namespace.get("RESULT_SYNC_HOST_CHECK_PATHS") or ()
+                ),
             ),
         )
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+from pathlib import Path
 
 
 LEASE_AGENT_SOURCE = r'''#!/usr/bin/env python3
@@ -189,7 +190,8 @@ def _gpu_metrics(nvidia_smi_hint, nvidia_ld_path, physical_gpus):
         return [], {}, False
 
     cards = []
-    for pos, line in enumerate(raw_gpus.splitlines()):
+    lines = [line for line in raw_gpus.splitlines() if line.strip()]
+    for pos, line in enumerate(lines):
         bits = [x.strip() for x in line.split(",")]
         if len(bits) < 6:
             continue
@@ -201,7 +203,15 @@ def _gpu_metrics(nvidia_smi_hint, nvidia_ld_path, physical_gpus):
             util_pct = int(float(bits[5]))
         except ValueError:
             continue
-        phys_idx = physical_gpus[pos] if pos < len(physical_gpus) else log_idx
+        # Device cgroups can remap a single card to logical zero. Other
+        # configurations expose every card through NVML, including unrelated
+        # Slurm jobs. Only the allocated physical IDs may enter the pool.
+        if len(lines) == len(physical_gpus):
+            phys_idx = physical_gpus[pos]
+        elif len(lines) > len(physical_gpus) and log_idx in physical_gpus:
+            phys_idx = log_idx
+        else:
+            continue
         cards.append({
             "idx": int(phys_idx),
             "logical_idx": log_idx,
@@ -213,11 +223,12 @@ def _gpu_metrics(nvidia_smi_hint, nvidia_ld_path, physical_gpus):
         })
 
     pid_vram = {}
-    if smi_path:
+    visible_uuids = {card["uuid"] for card in cards}
+    if smi_path and visible_uuids:
         raw_apps = _query_nvidia_smi(smi_path, smi_env, apps_query) or ""
         for line in raw_apps.splitlines():
             bits = [x.strip() for x in line.split(",")]
-            if len(bits) < 3:
+            if len(bits) < 3 or bits[0] not in visible_uuids:
                 continue
             try:
                 pid = int(bits[1])
@@ -310,22 +321,18 @@ def _host_metrics():
     user_thread_limit = None
     try:
         out = subprocess.check_output(
-            ["ps", "-eLo", "user="],
+            ["ps", "-u", str(os.getuid()), "-o", "nlwp="],
             stderr=subprocess.DEVNULL,
             timeout=3,
         ).decode("utf-8", "replace")
-        me = os.environ.get("USER") or ""
-        if not me:
-            import pwd
-            me = pwd.getpwuid(os.getuid()).pw_name
-        user_threads = sum(1 for line in out.splitlines() if line.strip() == me)
+        # Default ps name columns truncate long login names.
+        user_threads = sum(int(line) for line in out.splitlines() if line.strip())
     except Exception:
         pass
     try:
         import resource
         soft_lim, _ = resource.getrlimit(resource.RLIMIT_NPROC)
-        if soft_lim and soft_lim > 0:
-            user_thread_limit = int(soft_lim)
+        user_thread_limit = 0 if soft_lim == resource.RLIM_INFINITY else int(soft_lim)
     except Exception:
         pass
     return {
@@ -347,7 +354,8 @@ def _ps_tree_snapshot():
     pgid_map = {}
     try:
         out = subprocess.check_output(
-            ["ps", "-eo", "pid=,ppid=,pgid=,rss=,pcpu=,stat="],
+            # CentOS 7 treats everything after the first '=' as a header.
+            ["ps", "-eo", "pid,ppid,pgid,rss,pcpu,stat", "--no-headers"],
             stderr=subprocess.DEVNULL,
             timeout=4,
         ).decode("utf-8", "replace")
@@ -422,7 +430,7 @@ class LeaseAgent(object):
         self.slurm_job_id = str(os.environ.get("SLURM_JOB_ID") or "")
         self.cpuset_count = _cpuset_count()
         self.physical_gpus = _parse_gpu_indices(
-            os.environ.get("SLURM_JOB_GPUS") or os.environ.get("SLURM_STEP_GPUS") or ""
+            os.environ.get("SLURM_STEP_GPUS") or os.environ.get("SLURM_JOB_GPUS") or ""
         )
         self.logical_cuda_devices = (
             _parse_logical_cuda_devices(os.environ.get("CUDA_VISIBLE_DEVICES"), len(self.physical_gpus))
@@ -430,6 +438,7 @@ class LeaseAgent(object):
         )
         self.started_at = time.time()
         self.tasks = {}
+        self.util_history = {}
         self.idle_since = self.started_at
         self.shutdown_requested = False
         os.makedirs(self.req_dir, exist_ok=True)
@@ -714,6 +723,12 @@ class LeaseAgent(object):
         gpu_cards, pid_vram_mb, gpu_monitor_only = _gpu_metrics(
             self.nvidia_smi, self.nvidia_ld_path, self.physical_gpus
         )
+        now = time.monotonic()
+        for card in gpu_cards:
+            samples = self.util_history.setdefault(card["idx"], [])
+            samples.append((now, card["util_pct"]))
+            samples[:] = [(ts, u) for ts, u in samples if ts >= now - 11]
+            card["admission_util_pct"] = max(card["util_pct"], sum(u for _, u in samples) / len(samples))
         task_rows, active_count, active_slots = self._collect_task_telemetry(pid_vram_mb=pid_vram_mb)
         host = _host_metrics()
         payload = {
@@ -869,6 +884,8 @@ class LeaseAgent(object):
             )
 
 
+''' + Path(__file__).with_name("step_agent.py").read_text(encoding="utf-8") + r'''
+
 def main():
     parser = argparse.ArgumentParser(description="Scheduleurm Slurm lease agent")
     parser.add_argument("--lease-dir", required=True)
@@ -876,14 +893,17 @@ def main():
     parser.add_argument("--idle-timeout-s", type=float, default=180.0)
     parser.add_argument("--nvidia-smi", default="")
     parser.add_argument("--nvidia-ld-path", default="")
+    parser.add_argument("--batch-step", action="store_true")
     args = parser.parse_args()
-    agent = LeaseAgent(
+    agent = (BatchStepAgent if args.batch_step else LeaseAgent)(
         args.lease_dir,
         args.broker_lock,
         args.idle_timeout_s,
         nvidia_smi=args.nvidia_smi,
         nvidia_ld_path=args.nvidia_ld_path,
     )
+    if args.batch_step:
+        agent.attach()
     agent.run()
 
 

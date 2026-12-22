@@ -6,6 +6,10 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 from scheduler_cpu.capacity import reserved_cpu_slots_for_task
+from scheduler_cpu.lease_capacity import (
+    gpu_admission_budget, gpu_lease_block_reason, gpu_lease_slots,
+    gpu_task_count as card_task_count, unavailable_lease_reason,
+)
 
 
 @dataclass(frozen=True)
@@ -53,6 +57,8 @@ def gpu_fits(task, gpu, node_info, runtime: PlacementRuntime):
     partially occupied JAX/PyTorch card is exactly the scenario that makes OOM
     forensics ambiguous and can kill useful in-flight progress.
     """
+    if gpu_lease_block_reason(task, gpu, node_info.get("_scheduler_node_state") or {}):
+        return False
     cap = node_info.get("max_vram_per_task")
     if (cap is not None and task["est_vram_mb"] > cap
             and not runtime.hard_rule_bypassed("max_vram_per_task", task, node_info=node_info, gpu=gpu)):
@@ -61,7 +67,7 @@ def gpu_fits(task, gpu, node_info, runtime: PlacementRuntime):
         freeze = runtime.gpu_freeze_line_mb(int(gpu.get("total_mb") or 0))
         used = int(gpu.get("used_mb") or 0)
         need = int(task.get("est_vram_mb") or 0)
-        tracked_occupied = int(gpu.get("running_task_count") or 0) > 0
+        tracked_occupied = card_task_count(gpu) > 0
         memory_occupied = used >= max(1, int(runtime.gpu_empty_used_mb or 0))
         if (
             freeze > 0
@@ -73,13 +79,17 @@ def gpu_fits(task, gpu, node_info, runtime: PlacementRuntime):
     # don't pack more — the new task would just steal cycles and slow everyone down.
     # The "occupied" guard (>100MB) avoids blocking on a transient util spike on an empty GPU.
     util_limit = runtime.node_gpu_util_limit(node_info)
-    if (util_limit is not None and gpu["used_mb"] > 100 and gpu.get("util_pct", 0) >= util_limit
+    if (util_limit is not None and (gpu["used_mb"] > 100 or gpu.get("lease_task_count"))
+            and gpu.get("util_pct", 0) >= util_limit
             and not runtime.hard_rule_bypassed("gpu_util_saturation", task, node_info=node_info, gpu=gpu)):
         return False
-    if gpu["free_mb"] < task["est_vram_mb"] + runtime.vram_margin_mb:
+    cost, free = gpu_admission_budget(task, gpu)
+    if cost < 0:
+        return False
+    if free < cost + runtime.vram_margin_mb:
         if not runtime.hard_rule_bypassed("vram_margin", task, node_info=node_info, gpu=gpu):
             return False
-        if gpu["free_mb"] < task["est_vram_mb"]:
+        if free < cost:
             return False
     if runtime.algorithm_gpu_fit_block_reason(task, gpu, node_info):
         return False
@@ -271,10 +281,13 @@ def pick_placement(task, nodes, runtime: PlacementRuntime, extra_allowed_nodes=N
         total_cpu = max(1, int(node_info.get("cpu_cores") or n.get("total_cpu") or 1))
         # Include earlier launch intents and staging reservations in this batch,
         # without counting live usage and declared slots twice.
+        gpu_lease = n.get("slurm_lease_active") and not (cpu_only or cpu_fallback)
+        cpu_cost = (gpu_lease_slots(task) if gpu_lease
+                    else reserved_cpu_slots_for_task(task, default_cpu_cores=1))
         planned_cpu = max(
             total_cpu - min(total_cpu, score_free_cpu),
             int(n.get("cpu_slot_reserved") or 0),
-        ) + reserved_cpu_slots_for_task(task, default_cpu_cores=1)
+        ) + cpu_cost
         post_cpu_pressure = planned_cpu / total_cpu
         staging_penalty = 0 if task.get("stage_input_target") == n["name"] else 1
         out = []
@@ -290,6 +303,7 @@ def pick_placement(task, nodes, runtime: PlacementRuntime, extra_allowed_nodes=N
                      -score_free_cpu, staging_penalty, rt_unknown, rt, lease_load, -n["free_ram_mb"])
             out.append((score, n["name"], None))
         else:
+            expandable = []
             for g in n["gpus"]:
                 try:
                     g_idx = int(g.get("idx"))
@@ -300,7 +314,7 @@ def pick_placement(task, nodes, runtime: PlacementRuntime, extra_allowed_nodes=N
                 max_tasks_per_gpu = runtime.gpu_task_cap_for_task(task, node_info)
                 if max_tasks_per_gpu is not None:
                     try:
-                        gpu_task_count = int(g.get("running_task_count") or 0)
+                        gpu_task_count = card_task_count(g)
                         gpu_task_cap = int(max_tasks_per_gpu)
                     except Exception:
                         gpu_task_count = 0
@@ -316,18 +330,30 @@ def pick_placement(task, nodes, runtime: PlacementRuntime, extra_allowed_nodes=N
                 # GPU pressure precedes host headroom, including other users' work.
                 used = int(g.get("used_mb") or 0)
                 total = max(1, int(g.get("total_mb") or 1))
-                need = int(task.get("est_vram_mb") or 0)
-                gpu_task_count = int(g.get("running_task_count") or 0)
+                need, free = gpu_admission_budget(task, g)
+                gpu_task_count = card_task_count(g)
                 occupied = int(used >= runtime.gpu_empty_used_mb or gpu_task_count > 0)
+                # Score the same RAM budget used at admission. A guarded peer
+                # can reuse a peak reservation that still counts in used_mb.
+                if gpu_lease:
+                    used = max(0, total - free)
                 post_vram_pressure = float(used + need) / float(total)
-                gpu_pressure = max(post_vram_pressure, float(g.get("util_pct") or 0) / 100)
+                util = float(g.get("util_pct") or 0) / 100
+                gpu_pressure = max(post_vram_pressure, util)
                 rt = runtime.candidate_runtime_seconds(task, n["name"], g["idx"])
                 rt_unknown = 1 if rt <= 0 else 0
                 score = (occupied, gpu_pressure, gpu_task_count + 1,
                          post_cpu_pressure, post_vram_pressure, staging_penalty,
                          rt_unknown, rt, used + need)
+                if gpu_lease:
+                    score += (util,)
                 score = runtime.algorithm_gpu_score(task, n, g, score)
-                out.append((score, n["name"], g["idx"]))
+                candidates = expandable if g.get("slurm_lease_expandable") else out
+                candidates.append((score, n["name"], g["idx"]))
+            # Expand this node's Slurm allocation only when no verified
+            # existing lease passes the same memory, CPU and utilization gates.
+            if not out:
+                out = expandable
         return out
 
     def _search(search_nodes):
@@ -454,6 +480,7 @@ def build_no_fit_reason(
         if cpu_fallback_node:
             cpu_fb_block = runtime.node_cpu_fallback_block_reason(task, name, node_info)
             if cpu_fb_block:
+                cpu_fb_block = unavailable_lease_reason(task, n, node_info) or cpu_fb_block
                 reasons.append(f"{name}={cpu_fb_block}")
                 continue
             ok_node, why_node = runtime.node_resources_ok(task, n, node_info)
@@ -476,6 +503,9 @@ def build_no_fit_reason(
             gpu_reasons = []
             for g in n["gpus"]:
                 sub = []
+                lease_reason = gpu_lease_block_reason(task, g, n)
+                if lease_reason:
+                    sub.append(lease_reason)
                 algo_reason = runtime.algorithm_gpu_fit_block_reason(
                     task, g, node_info_with_state)
                 if algo_reason:
@@ -483,7 +513,7 @@ def build_no_fit_reason(
                 max_tasks_per_gpu = runtime.gpu_task_cap_for_task(task, node_info)
                 if max_tasks_per_gpu is not None:
                     try:
-                        gpu_task_count = int(g.get("running_task_count") or 0)
+                        gpu_task_count = card_task_count(g)
                         gpu_task_cap = int(max_tasks_per_gpu)
                     except Exception:
                         gpu_task_count = 0
@@ -495,7 +525,7 @@ def build_no_fit_reason(
                         sub.append(f"tasks {gpu_task_count}/{gpu_task_cap}")
                 if not gpu_fits(task, g, node_info_with_state, runtime):
                     freeze = runtime.gpu_freeze_line_mb(int(g.get("total_mb") or 0))
-                    tracked_occupied = int(g.get("running_task_count") or 0) > 0
+                    tracked_occupied = card_task_count(g) > 0
                     memory_occupied = int(g.get("used_mb") or 0) >= max(
                         1, int(runtime.gpu_empty_used_mb or 0)
                     )
@@ -510,9 +540,13 @@ def build_no_fit_reason(
                         sub.append(
                             f"1/3+grace mem ({g['used_mb']}+{task.get('est_vram_mb') or 0}>={freeze}MB)")
                     util_limit = runtime.node_gpu_util_limit(node_info)
-                    if util_limit is not None and g["used_mb"] > 100 and g.get("util_pct", 0) >= util_limit:
+                    if (util_limit is not None and (g["used_mb"] > 100 or g.get("lease_task_count"))
+                            and g.get("util_pct", 0) >= util_limit):
                         sub.append(f"util {g['util_pct']}%")
-                    if (g["free_mb"] < (task.get("est_vram_mb") or 0) + runtime.vram_margin_mb
+                    cost, free = gpu_admission_budget(task, g)
+                    if cost < 0:
+                        sub.append("incompatible GPU stage locks or pair full")
+                    elif (free < cost + runtime.vram_margin_mb
                             and not runtime.hard_rule_bypassed(
                                 "vram_margin", task, node_info=node_info,
                                 node_state=n, gpu=g)):

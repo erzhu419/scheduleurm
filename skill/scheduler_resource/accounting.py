@@ -208,6 +208,10 @@ def reconcile_aggregate_only_vram(state: dict, nodes: list, *, deps: AggregateVr
             ]
             if not tasks:
                 continue
+            # A paired worker can legitimately be on CPU for minutes while
+            # its sibling holds the GPU. Only use per-process measurements.
+            if any(t.get("lease_id") and t.get("gpu_phase_group") for t in tasks):
+                continue
             baselines = []
             for task in tasks:
                 snap = task.get("last_launch_pre_snapshot") or {}
@@ -233,7 +237,10 @@ def reconcile_aggregate_only_vram(state: dict, nodes: list, *, deps: AggregateVr
                 for task in unknown:
                     if task.get("vram_estimation_source") in ("aggregate_residual", "aggregate_observed_zero", None):
                         task["current_vram_mb"] = 0
-                        task["peak_vram_mb"] = 0
+                        # Preserve any positive historical peak_vram_mb observed in earlier
+                        # active GPU phases; an idle gap between sub-stages only means current
+                        # VRAM is zero, never that peak VRAM was zero.
+                        task["peak_vram_mb"] = max(0, int(task.get("peak_vram_mb") or 0))
                         task["vram_estimation_source"] = "aggregate_observed_zero"
                         task["vram_estimation_note"] = (
                             f"aggregate GPU memory on {node_name}:GPU{gpu_idx} has no residual for this task"
@@ -310,6 +317,7 @@ def reserve_inflight_vram(state: dict, nodes: list, *, deps: InflightVramReserva
             if gpu["idx"] != task["gpu_idx"]:
                 continue
             gpu.setdefault("observed_used_mb", int(gpu.get("used_mb") or 0))
+            gpu.setdefault("observed_free_mb", int(gpu.get("free_mb") or 0))
             gpu["used_mb"] = min(gpu["total_mb"], gpu["used_mb"] + reserve)
             gpu["free_mb"] = max(0, gpu["free_mb"] - reserve)
             gpu["reserved_vram_mb"] = (

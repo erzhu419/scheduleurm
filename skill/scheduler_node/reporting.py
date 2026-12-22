@@ -64,6 +64,41 @@ def iter_node_summary_nodes(nodes: list, *, deps: NodeReportingDeps) -> list:
     )
 
 
+def display_gpus(node: dict) -> list[dict]:
+    """Prefer measured rows per physical GPU, preserving scheduling inputs."""
+    cards = {g["idx"]: g for g in node.get("gpus") or []}
+    cards.update({g["idx"]: g for g in node.get("monitor_gpus") or []})
+    history = (node.get("process_snapshot") or {}).get("gpu_util_10s") or {}
+    return [
+        {**gpu, "util_10s": history.get(str(idx))}
+        for idx, gpu in sorted(cards.items(), key=lambda item: int(item[0]))
+    ]
+
+
+def gpu_monitor_label(node: dict) -> str:
+    """Distinguish a busy Slurm pool from an administratively disabled GPU."""
+    total = int(node.get("slurm_total_gpus") or 0)
+    if (node.get("slurm_lease_active") and total
+            and int(node.get("slurm_alloc_gpus") or 0) >= total
+            and not node.get("slurm_gpu_lease_count")):
+        return f"{total}/{total} outside lease"
+    return "monitor only"
+
+
+def gpu_util_text(gpu: dict, *, recent=True, compute=False) -> str:
+    value = gpu.get("util_10s") if recent else None
+    if value is None:
+        if gpu.get("gpu_telemetry_unavailable") or gpu.get("slurm_lease_expandable"):
+            return "--"
+        value = gpu.get("util_short_pct", gpu.get("util_pct"))
+    if not isinstance(value, (int, float)) or not 0 <= value <= 100:
+        return "--"
+    label = "<1" if 0 < value < 1 else str(round(value))
+    if compute and gpu.get("util_pct_compute") is not None:
+        label += f"/{gpu['util_pct_compute']}"
+    return label + "%"
+
+
 def print_node_summary(nodes: list, *, deps: NodeReportingDeps) -> None:
     deps.print_fn("=== nodes ===")
     for node in iter_node_summary_nodes(nodes, deps=deps):
@@ -72,17 +107,17 @@ def print_node_summary(nodes: list, *, deps: NodeReportingDeps) -> None:
             deps.print_fn(f"  {display_name:11s} DOWN ({node.get('error','?')})")
             continue
         gpu_parts = []
-        for gpu in node.get("gpus") or node.get("monitor_gpus") or []:
+        for gpu in display_gpus(node):
             mem_pct = int(round(100 * gpu["used_mb"] / max(gpu["total_mb"], 1)))
             gpu_parts.append(
                 f"GPU{gpu['idx']}={deps.format_mem_gb(gpu['used_mb'])}/"
                 f"{deps.format_mem_gb(gpu['total_mb'])}"
                 f"(free={deps.format_mem_gb(gpu.get('free_mb', 0))}, "
-                f"mem:{mem_pct}%, util:{gpu['util_pct']}%)"
+                f"mem:{mem_pct}%, util:{gpu_util_text(gpu)})"
             )
         gpu_str = ", ".join(gpu_parts) if gpu_parts else "CPU-only"
         if node.get("monitor_gpus") and not node.get("gpus"):
-            gpu_str += " (GPU monitor only)"
+            gpu_str += f" (GPU {gpu_monitor_label(node)})"
         elif node.get("gpu_probe_error") and not gpu_parts:
             gpu_str = "GPU probe failed"
         load = node.get("loadavg", 0)

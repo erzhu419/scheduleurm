@@ -9,6 +9,7 @@ import ctypes as c
 import json
 import os
 import subprocess
+import sys
 import time
 
 
@@ -179,10 +180,11 @@ def main():
             result["processes"] = workload_rows(before, after, stop - start, time.time())
         except Exception:
             result["process_probe_error"] = "Windows process counters unavailable"
-    try:
-        result["monitor_gpus"] = gpu_rows()
-    except Exception:
-        result["gpu_probe_error"] = "Windows nvidia-smi unavailable"
+    if "--no-gpu" not in sys.argv[1:]:
+        try:
+            result["monitor_gpus"] = gpu_rows()
+        except Exception:
+            result["gpu_probe_error"] = "Windows nvidia-smi unavailable"
     print("WINDOWS_MONITOR " + json.dumps(result, separators=(",", ":")))
 
 

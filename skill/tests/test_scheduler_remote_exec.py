@@ -219,7 +219,11 @@ def test_run_on_local_uses_local_bash_without_ssh():
     rc, out, err = run_on("local", "pwd", deps=_deps(calls=calls))
 
     assert (rc, out, err) == (0, "local-out", "")
-    assert calls == [("run", ["bash", "-lc", "pwd"], {"capture_output": True, "timeout": 15, "text": True})]
+    assert calls == [(
+        "run",
+        ["bash", "-lc", "pwd"],
+        {"capture_output": True, "timeout": 15, "text": True, "errors": "replace"},
+    )]
 
 
 def test_run_windows_ps_uses_encoded_command_and_decodes_bytes():
@@ -466,3 +470,18 @@ def test_timed_out_ssh_evicts_hung_mux_but_keeps_healthy_mux(tmp_path):
     assert killed == [(1142650, 9)]
     assert not outer_sock.exists()
     assert jump_sock.exists()
+
+
+def test_run_ssh_subprocess_defaults_text_errors_replace_for_sliced_utf8():
+    seen_kwargs = []
+
+    def fake_popen(args, **kwargs):
+        seen_kwargs.append(kwargs)
+        return _Proc(0, "ok", "")
+
+    deps = _deps()
+    deps = replace(deps, subprocess_popen=fake_popen)
+    proc = run_ssh_subprocess(["ssh", "host", "tail -c 4096 /tmp/x.log"], timeout=5, capture_output=True, text=True, deps=deps)
+
+    assert proc.returncode == 0
+    assert seen_kwargs and seen_kwargs[0]["errors"] == "replace"

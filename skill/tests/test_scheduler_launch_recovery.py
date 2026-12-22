@@ -1,5 +1,7 @@
 from contextlib import contextmanager
 
+import pytest
+
 from skill.scheduler_launch_recovery import (
     LaunchRecoveryDeps,
     StaleLaunchRecoveryDeps,
@@ -211,6 +213,28 @@ def test_outside_lock_recovery_scans_one_time_per_node_for_large_batch():
         "test-recovery:commit",
     ]
     assert len([call for call in calls if call[0] == "save"]) == 1
+
+
+@pytest.mark.parametrize("outside_lock", [False, True])
+def test_revert_clears_old_step_identity_but_keeps_gpu_request(outside_lock):
+    attempt = dict(lease_id="step", lease_slurm_job_id="80", lease_slurm_step_id=0,
+                   lease_reserved_slots=2, lease_task_key="old", lease_client_id="client",
+                   launch_token="old", exit_status_token="old", exit_status_path="/test/old",
+                   exit_code=0, backend_finished_at=800.0)
+    task = dict(attempt, id="t1", status="launching", node="node007", launching_started_at=900.0,
+                gpu_step_cpu_cores=2, cpu_cores=6, gpu_phase_group="shared")
+    state = {"tasks": [task]}
+    if outside_lock:
+        evidence = {"node007": {"ok": True, "absence_proven": True}}
+        count = recover_stale_launching_tasks_outside_lock(
+            reset_s=30, deps=_outside_deps(state, evidence, calls=[]),
+        )
+    else:
+        count = recover_stale_launching_tasks(state, reset_s=30, deps=_deps())
+    assert count == 1 and task["status"] == "queued"
+    assert not (attempt.keys() & task.keys())
+    assert task["gpu_step_cpu_cores"] == 2 and task["cpu_cores"] == 6
+    assert task["gpu_phase_group"] == "shared"
 
 
 def test_outside_lock_recovery_merges_live_exit_missing_and_probe_error_safely():

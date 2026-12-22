@@ -209,3 +209,60 @@ def test_slurm_process_failure_preserves_lease_health_and_capacity(failure):
     )
     assert got.pop("process_probe_error")
     assert got == row
+
+
+def test_node007_lease_gpu_telemetry_enriches_monitor_gpus_without_changing_capacity():
+    row = {
+        "name": "node007",
+        "alive": True,
+        "slurm_lease_active": True,
+        "gpus": [],
+        "free_cpu": 8,
+        "total_cpu": 32,
+        "slurm_total_gpus": 4,
+        "slurm_idle_gpus": 0,
+    }
+    captured = []
+
+    def run_on(host, cmd, *, timeout, check):
+        assert host == "login_hpc" and not check
+        captured.append(cmd)
+        body = (
+            "__SCHED_NODE_BEGIN__ node007\n"
+            "0, 387, 11264, 10623, 10\n"
+            "1, 8000, 11264, 3000, 90\n"
+            "2, 387, 11264, 10623, 0\n"
+            "3, 5120, 11264, 6000, 60\n"
+            "===SEP===\n"
+            "0, 16\n1, 96\n2, 0\n3, 66\n"
+            "---SAMPLE---\n"
+            "0, 19\n1, 99\n2, 0\n3, 69\n"
+            "---SAMPLE---\n"
+            "===SEP===\n"
+            "===SCHEDULEURM_PROCESSES===\n"
+            '{"sampled_at": 123, "processes": [{"pid": 99, "comm": "python"}]}\n'
+            "__SCHED_NODE_END__ node007 0\n"
+        )
+        return 0, body, ""
+
+    configs = _lease_process_configs()
+    configs["node007"] = {
+        "host": "192.0.2.10",
+        "ssh_user": "hpcuser",
+        "slurm_lease": True,
+        "slurm_lease_node": "node007",
+        "slurm_process_probe": True,
+        "slurm_gpu_telemetry_probe": True,
+        "nvidia_smi_path": "/usr/bin/nvidia-smi",
+    }
+    got, = sudo_probe.with_lease_process_snapshots(
+        [row], node_configs=configs, run_on=run_on,
+    )
+    assert len(captured) == 1 and "nvidia-smi" in captured[0]
+    assert got["gpus"] == []  # Slurm capacity unchanged
+    assert got["free_cpu"] == 8
+    assert len(got["monitor_gpus"]) == 4
+    assert [g["idx"] for g in got["monitor_gpus"]] == [0, 1, 2, 3]
+    assert got["monitor_gpus"][1]["free_mb"] == 3000
+    assert got["monitor_gpus"][1]["util_pct"] == 95
+    assert got["process_snapshot"]["processes"][0]["pid"] == 99

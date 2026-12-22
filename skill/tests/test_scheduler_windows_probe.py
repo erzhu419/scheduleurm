@@ -199,6 +199,28 @@ def test_monitor_cpu_ram_gpu_and_processes_are_separate_from_dispatch_capacity()
     assert out["process_snapshot"]["received_at"] > 0
 
 
+def test_windows_monitor_gpus_false_suppresses_gpu_fields_and_passes_no_gpu():
+    gpu = dict(idx=0, name="NVIDIA T1000", used_mb=651, total_mb=4096, free_mb=3285, util_pct=5)
+    row = dict(pid=42, pgid=20, owner="unknown", comm="python.exe",
+               ancestors=[20], pcpu=50, elapsed_s=600, rss_mb=100)
+    data = json.dumps({"monitor_gpus": [gpu], "processes": [row]})
+    deps, calls = _node_probe_deps(
+        nodes={"win": {
+            "windows_python": r"F:\v\Scripts\python.exe",
+            "windows_monitor": True,
+            "windows_monitor_gpus": False,
+        }},
+        subprocess_result=_Proc(stdout=("454000|524141|256|12\r\nWINDOWS_MONITOR " + data).encode()),
+    )
+    out = probe_windows_node("win", deps=deps)
+    assert calls[0][1][-4:] == ["-I", "-B", "-", "--no-gpu"]
+    assert out["gpus"] == []
+    assert "monitor_gpus" not in out
+    assert "gpu_probe_error" not in out
+    assert out["windows_host_cpu_pct"] == 12
+    assert out["process_snapshot"]["processes"] == [row]
+
+
 @pytest.mark.parametrize("raw", [b"", b"WINDOWS_MONITOR {", b'WINDOWS_MONITOR {"processes":[{}]}'])
 def test_partial_windows_monitor_output_preserves_capacity(raw):
     def timeout(*args, **kwargs):

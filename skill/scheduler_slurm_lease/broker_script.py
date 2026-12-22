@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+from pathlib import Path
 
 
 LEASE_BROKER_SOURCE = r'''#!/usr/bin/env python3
@@ -311,7 +312,7 @@ def _lease_active_slots(lease_dir, hb, now):
                 continue
             if now - reserved_at <= RESERVATION_STALE_S and (hb_ts <= reserved_at + 10.0):
                 active_by_key[key_s] = max(1, int(res.get("reserved_slots") or 1))
-    return sum(active_by_key.values()), active_by_key
+    return sum(active_by_key.values()), active_by_key, reservations if isinstance(reservations, dict) else {}
 
 
 def _scan_leases(lease_root, user_jobs, now, prune_dead=False):
@@ -328,6 +329,10 @@ def _scan_leases(lease_root, user_jobs, now, prune_dead=False):
         _nfs_refresh_dir(ldir)
         meta = _read_json(os.path.join(ldir, "meta.json"))
         if not isinstance(meta, dict):
+            if prune_dead and re.fullmatch(r"step-\d+-[a-f0-9]{12}", name):
+                failed = _read_json(os.path.join(ldir, "failed.json"), {})
+                if failed and now - failed.get("ts", now) > DEAD_LEASE_RETAIN_S:
+                    shutil.rmtree(ldir, ignore_errors=True)
             continue
         job_id = str(meta.get("slurm_job_id") or "")
         job_info = user_jobs.get(job_id)
@@ -354,21 +359,39 @@ def _scan_leases(lease_root, user_jobs, now, prune_dead=False):
         )
         slots_total = max(1, int(meta.get("slots_total") or 1))
         if healthy or starting:
-            used_slots, active_keys = _lease_active_slots(ldir, hb, now)
+            used_slots, active_keys, reservations = _lease_active_slots(ldir, hb, now)
             free_slots = max(0, slots_total - used_slots)
         else:
-            used_slots, active_keys, free_slots = 0, {}, 0
+            used_slots, active_keys, free_slots, reservations = 0, {}, 0, {}
+        active_rows = {k: reservations.get(k) or {} for k in active_keys}
+        phase_groups = set(str(row.get("gpu_phase_group") or "") for row in active_rows.values())
+        hb_tasks = (hb or {}).get("tasks") or {}
+        if meta.get("allocation_id") and (not meta.get("batch_client")
+                or not _enough_batch_time(meta.get("batch_end"), now)):
+            free_slots = 0  # retire legacy or expiring steps without disrupting children
+        peak_budget = sum(max(int(r.get("est_vram_mb") or 0),
+                              int((hb_tasks.get(k) or {}).get("peak_vram_mb") or 0))
+                          for k, r in active_rows.items())
         entry = {
             "lease_id": str(meta.get("lease_id") or name),
             "lease_dir": ldir,
             "node": str(meta.get("node") or ""),
             "slurm_job_id": job_id,
+            "slurm_step_id": meta.get("slurm_step_id"),
+            "allocation_id": meta.get("allocation_id"),
+            "batch_client": meta.get("batch_client"),
+            "reserved_peak_mb": peak_budget,
             "slurm_state": slurm_state,
             "slurm_cpus": int(meta.get("slurm_cpus") or 0),
             "slurm_gpus": int(meta.get("slurm_gpus") or 0),
             "physical_gpus": list((hb or {}).get("physical_gpus") or (ready or {}).get("physical_gpus") or []),
             "gpu_cards": list((hb or {}).get("gpus") or []),
             "gpu_monitor_only": bool((hb or {}).get("gpu_monitor_only")),
+            "lease_phase_group": next(iter(phase_groups)) if len(phase_groups) == 1 else "",
+            "lease_phase_peak_mb": max([int(r.get("est_vram_mb") or 0) for r in active_rows.values()] or [0]),
+            "lease_phase_peer_mb": max([int(r.get("gpu_phase_peer_mb") or 0) for r in active_rows.values()] or [0]),
+            "pending_vram_mb": sum(int(r.get("est_vram_mb") or 0)
+                                   for k, r in active_rows.items() if k not in hb_tasks),
             "slots_total": slots_total,
             "slots_used": used_slots,
             "slots_free": free_slots,
@@ -566,6 +589,9 @@ def _wait_for_lease_ready(lease_dir, job_id, slurm_bin_dir, user, timeout_s=20.0
     return False, "slurm lease job %s did not start within %.0fs (%s)" % (job_id, timeout_s, last_reason or "pending")
 
 
+''' + Path(__file__).with_name("discovery.py").read_text(encoding="utf-8") + r'''
+''' + Path(__file__).with_name("step_broker.py").read_text(encoding="utf-8") + r'''
+
 def cmd_probe(args):
     now = time.time()
     user = _current_user()
@@ -586,8 +612,9 @@ def cmd_probe(args):
     qos_remaining_cpus = max(0, max_total_cpus - qos_cpus_used) if max_total_cpus > 0 else None
     max_total_gpus = int(getattr(args, "max_total_gpus", 0) or 0)
     qos_remaining_gpus = max(0, max_total_gpus - qos_gpus_used) if max_total_gpus > 0 else None
-    max_jobs = max(1, int(args.max_jobs or 8))
-    jobs_remaining = max(0, max_jobs - len(user_jobs))
+    # Zero disables the optional client budget. Slurm enforces MaxJobs.
+    max_jobs = max(0, int(args.max_jobs or 0))
+    jobs_remaining = max(0, max_jobs - len(user_jobs)) if max_jobs else None
     cpus_per_slot = max(1, int(args.cpus_per_slot or 1))
     gpu_vram_mb = max(0, int(getattr(args, "gpu_vram_mb", 0) or 0))
 
@@ -616,23 +643,31 @@ def cmd_probe(args):
         node_leases = leases_by_node.get(name, [])
         cpu_leases = [l for l in node_leases if int(l.get("slurm_gpus") or 0) == 0]
         gpu_leases = [l for l in node_leases if int(l.get("slurm_gpus") or 0) > 0]
+        parents = []
+        if (getattr(args, "batch_steps", False) and cpus_per_slot == 1
+                and snode.get("slurm_alloc_gpus", 0) > len(gpu_leases)):
+            try:
+                parents = _batch_candidates(args, user_jobs, user, name,
+                                            {l["slurm_job_id"] for l in node_leases})
+            except (OSError, ValueError, KeyError, subprocess.TimeoutExpired) as exc:
+                print("batch step discovery unavailable: %s" % exc, file=sys.stderr)
         lease_slots_total = sum(l["slots_total"] for l in node_leases)
         lease_slots_used = sum(l["slots_used"] for l in node_leases)
         lease_slots_free = sum(l["slots_free"] for l in node_leases)
-        cpu_lease_slots_free = sum(l["slots_free"] for l in cpu_leases)
         expand_cpus = snode["slurm_idle_cpus"]
         if qos_remaining_cpus is not None:
             expand_cpus = min(expand_cpus, qos_remaining_cpus)
-        expandable_slots = (expand_cpus // cpus_per_slot) if jobs_remaining > 0 else 0
-        free_slots = cpu_lease_slots_free + expandable_slots
+        expandable_slots = 0 if jobs_remaining == 0 else expand_cpus // cpus_per_slot
+        # Aggregate physical budget. CPU/GPU eligibility is checked separately
+        # against the corresponding per-job lists, including at the job limit.
+        free_slots = lease_slots_free + expandable_slots
 
         expand_gpus = int(snode.get("slurm_idle_gpus") or 0)
         if qos_remaining_gpus is not None:
             expand_gpus = min(expand_gpus, qos_remaining_gpus)
-        if jobs_remaining <= 0 or expand_cpus < cpus_per_slot:
-            expand_gpus = 0
-        else:
-            expand_gpus = min(expand_gpus, jobs_remaining, expand_cpus // cpus_per_slot)
+        expand_gpus = min(expand_gpus, expand_cpus // cpus_per_slot)
+        if jobs_remaining is not None:
+            expand_gpus = min(expand_gpus, jobs_remaining)
 
         lease_gpu_cards = []
         for l in gpu_leases:
@@ -643,7 +678,13 @@ def cmd_probe(args):
                     card["lease_id"] = l["lease_id"]
                     card["slurm_job_id"] = l["slurm_job_id"]
                     card["lease_slots_free"] = l["slots_free"]
+                    card["batch_client"] = l.get("batch_client")
+                    card["slurm_step_id"] = l.get("slurm_step_id")
+                    if l["slurm_gpus"] == 1:
+                        card["reserved_peak_mb"] = l.get("reserved_peak_mb", 0)
                     card["lease_task_count"] = len(l.get("active_keys") or {})
+                    for key in ("lease_phase_group", "lease_phase_peak_mb", "lease_phase_peer_mb"):
+                        card[key] = l.get(key)
                     if l.get("gpu_monitor_only"):
                         card["gpu_monitor_only"] = True
                     lease_gpu_cards.append(card)
@@ -655,6 +696,7 @@ def cmd_probe(args):
                         "total_mb": gpu_vram_mb,
                         "free_mb": gpu_vram_mb,
                         "util_pct": 0,
+                        "gpu_telemetry_unavailable": True,
                         "lease_id": l["lease_id"],
                         "slurm_job_id": l["slurm_job_id"],
                         "lease_slots_free": l["slots_free"],
@@ -705,6 +747,7 @@ def cmd_probe(args):
             "lease_gpus_total": sum(int(l.get("slurm_gpus") or 0) for l in gpu_leases),
             "expandable_gpus": expand_gpus,
             "lease_gpu_cards": lease_gpu_cards,
+            "batch_parents": parents,
             "lease_slots_total": lease_slots_total,
             "lease_slots_used": lease_slots_used,
             "lease_slots_free": lease_slots_free,
@@ -749,8 +792,59 @@ def _reserve_task_in_lease(lease_dir, task_key, req, task_slots, now):
         "client_id": str(req.get("client_id") or ""),
         "reserved_slots": task_slots,
         "reserved_at": now,
+        "est_vram_mb": int(req.get("est_vram_mb") or 0),
+        "gpu_phase_group": str(req.get("gpu_phase_group") or ""),
+        "gpu_phase_peer_mb": int(req.get("gpu_phase_peer_mb") or 0),
     }
     _atomic_write_json(tpath, reservations)
+
+
+''' + Path(__file__).with_name("phase_budget.py").read_text(encoding="utf-8") + r'''
+
+def _gpu_memory_fits(lease, req):
+    """Recheck telemetry while holding the shared broker lock."""
+    if lease.get("gpu_monitor_only"):
+        return False
+    if lease.get("batch_client") and lease["batch_client"] != req.get("client_id"):
+        return False
+    minimum = int(req.get("min_free_user_threads") or 0)
+    ceiling = float(req.get("max_user_thread_fraction") or 0)
+    if minimum or ceiling:
+        host = (lease.get("heartbeat") or lease).get("host") or {}
+        used = host.get("user_threads")
+        limit = host.get("user_thread_limit")
+        if used is None or limit is None:
+            return False
+        if limit > 0 and (limit - used < minimum or (ceiling and used >= ceiling * limit)):
+            return False
+    allocated = lease.get("physical_gpus") or []
+    cards = {c["idx"]: c for c in lease.get("gpu_cards") or []}
+    target = req.get("target_gpu_idx")
+    count = int(req.get("need_gpus") or 1)
+    selected = [target] if count == 1 and target in allocated else allocated[:count]
+    if len(selected) < count:
+        return False
+    for idx in selected:
+        card = cards.get(idx)
+        if not card or card.get("util_pct") is None or card.get("gpu_telemetry_unavailable"):
+            return False
+        threshold = req.get("gpu_util_limit")
+        util = max(card["util_pct"], card.get("admission_util_pct", 0))
+        if threshold is not None and (card.get("used_mb", 0) > 100 or lease.get("active_keys")) and util >= threshold:
+            return False
+        cost = phase_cost(req, len(lease.get("active_keys") or {}), lease.get("lease_phase_group"),
+                          lease.get("lease_phase_peak_mb"), lease.get("lease_phase_peer_mb"),
+                          int(card.get("total_mb") or 0))
+        if cost < 0:
+            return False
+        required = cost + int(req.get("vram_margin_mb") or 0)
+        total = int(card.get("total_mb") or (card.get("used_mb", 0) + card.get("free_mb", 0)))
+        if (len(allocated) == 1 and not lease.get("lease_phase_group")
+                and int(lease.get("reserved_peak_mb") or 0) + required > total):
+            return False
+        if int(card.get("free_mb") or 0) - int(lease.get("pending_vram_mb") or 0) < required:
+            return False
+    return True
 
 
 def cmd_launch(args):
@@ -775,7 +869,7 @@ def cmd_launch(args):
     qos = str(req.get("qos") or "")
     partition = str(req.get("partition") or "cpu")
     max_total_cpus = int(req.get("max_total_cpus") or 0)
-    max_jobs = max(1, int(req.get("max_jobs") or 8))
+    max_jobs = max(0, int(req.get("max_jobs") or 0))
     chunk_cpus = max(1, int(req.get("chunk_cpus") or 8))
     max_lease_cpus = int(req.get("max_lease_cpus") or 48)
     idle_timeout_s = float(req.get("idle_timeout_s") or 180.0)
@@ -790,6 +884,14 @@ def cmd_launch(args):
     chosen = None
     wait_lease = None
     new_meta = None
+
+    if req.get("batch_parent"):
+        try:
+            req["target_lease_id"] = _start_step(args, req, user)
+            req["new_gpu_lease"] = False
+        except (OSError, ValueError, KeyError, subprocess.TimeoutExpired) as exc:
+            print(json.dumps({"ok": False, "error": "slurm_lease_capacity: %s" % exc}))
+            return
 
     with open(broker_lock, "a+") as lock_fh:
         fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
@@ -854,16 +956,19 @@ def cmd_launch(args):
                     _reserve_task_in_lease(wait_lease["lease_dir"], task_key, req, task_slots, now)
 
             gpu_healthy = []
-            if chosen is None and need_gpus > 0:
+            if chosen is None and need_gpus > 0 and not req.get("new_gpu_lease"):
+                target_lease = req.get("target_lease_id")
                 gpu_healthy = [
                     l for l in leases
                     if l["node"] == node and l["healthy"]
                     and int(l.get("slurm_gpus") or 0) >= need_gpus
                     and l["slots_free"] >= task_slots
+                    and (not target_lease or target_lease == l["lease_id"])
                     and (
                         max_tasks_per_gpu <= 0
                         or len(l.get("active_keys") or {}) < max_tasks_per_gpu * int(l.get("slurm_gpus") or 1)
                     )
+                    and _gpu_memory_fits(l, req)
                 ]
                 # 1. Exact physical GPU match (multi-task GPU packing on chosen card).
                 if target_gpu_idx is not None:
@@ -871,11 +976,17 @@ def cmd_launch(args):
                     if exact:
                         exact.sort(key=lambda l: (len(l.get("active_keys") or {}), -l["slots_free"], l["created_at"]))
                         chosen = exact[0]
-                # 2. Reuse a warm idle GPU lease before submitting a brand-new Slurm GPU job.
+                # Do not let a stale selection change jobs, skip a per-card
+                # admission decision or open a new allocation as a side effect.
+                if target_lease and chosen is None:
+                    print(json.dumps({"ok": False, "error":
+                        "slurm_lease_capacity: selected GPU lease on %s changed, refresh placement" % node}))
+                    return
+                # 2. Prefer an existing lease for clients without a selected card.
                 if chosen is None:
-                    warm_idle = [l for l in gpu_healthy if len(l.get("active_keys") or {}) == 0]
+                    warm_idle = [l for l in gpu_healthy if target_gpu_idx is None or not l.get("active_keys")]
                     if warm_idle:
-                        warm_idle.sort(key=lambda l: (l["slurm_gpus"], l["created_at"]))
+                        warm_idle.sort(key=lambda l: (len(l.get("active_keys") or {}), l["slurm_gpus"], l["created_at"]))
                         chosen = warm_idle[0]
                 if chosen is not None:
                     _reserve_task_in_lease(chosen["lease_dir"], task_key, req, task_slots, now)
@@ -900,7 +1011,7 @@ def cmd_launch(args):
                     }))
                     return
 
-                can_expand_job = len(user_jobs) < max_jobs
+                can_expand_job = not max_jobs or len(user_jobs) < max_jobs
                 can_expand_gpu = (
                     need_gpus == 0
                     or (
@@ -935,27 +1046,12 @@ def cmd_launch(args):
                         )
 
                 if alloc_cpus < need_slurm_cpus:
-                    # For GPU tasks, if a new GPU job cannot be expanded (all free GPUs already
-                    # leased or job limit reached), pack onto the least-loaded healthy GPU lease
-                    # or wait on a starting GPU lease with free slots.
-                    starting_gpu = [
-                        l for l in leases
-                        if l["node"] == node and l.get("starting")
-                        and int(l.get("slurm_gpus") or 0) >= need_gpus
-                        and l["slots_free"] >= task_slots
-                        and (
-                            max_tasks_per_gpu <= 0
-                            or len(l.get("active_keys") or {}) < max_tasks_per_gpu * int(l.get("slurm_gpus") or 1)
-                        )
-                    ] if need_gpus > 0 else []
+                    # A starting GPU allocation does not yet have verified
+                    # card telemetry. Only share an already healthy lease.
                     if need_gpus > 0 and gpu_healthy:
                         gpu_healthy.sort(key=lambda l: (len(l.get("active_keys") or {}), -l["slots_free"], l["created_at"]))
                         chosen = gpu_healthy[0]
                         _reserve_task_in_lease(chosen["lease_dir"], task_key, req, task_slots, now)
-                    elif need_gpus > 0 and starting_gpu:
-                        starting_gpu.sort(key=lambda l: (len(l.get("active_keys") or {}), l["created_at"]))
-                        wait_lease = starting_gpu[0]
-                        _reserve_task_in_lease(wait_lease["lease_dir"], task_key, req, task_slots, now)
                     elif not can_expand_job:
                         print(json.dumps({
                             "ok": False,
@@ -1022,6 +1118,13 @@ def cmd_launch(args):
             return
         lease_id = new_meta["lease_id"]
         slurm_job_id = new_meta["slurm_job_id"]
+        if need_gpus:
+            hb = _read_json(os.path.join(lease_dir, "heartbeat.json")) or {}
+            first = dict(hb, gpu_cards=hb.get("gpus") or [])
+            if not _gpu_memory_fits(first, req):
+                print(json.dumps({"ok": False, "error":
+                    "slurm_lease_capacity: allocated GPU on %s lacks verified capacity" % node}))
+                return
     elif wait_lease is not None:
         lease_dir = wait_lease["lease_dir"]
         ok_ready, ready_err = _wait_for_lease_ready(
@@ -1073,6 +1176,8 @@ def cmd_launch(args):
 
     agent_resp["lease_id"] = lease_id
     agent_resp["slurm_job_id"] = slurm_job_id
+    if chosen and chosen.get("slurm_step_id") is not None:
+        agent_resp["slurm_step_id"] = chosen["slurm_step_id"]
     print(json.dumps(agent_resp, separators=(",", ":")))
 
 
@@ -1101,6 +1206,7 @@ def cmd_task_probe(args):
                     lease["healthy"] = True
 
     _nfs_refresh_dir(os.path.join(args.lease_root, "status"))
+    step_ids = False
     results = {}
     for spec in specs:
         tid = str(spec.get("task_id") or "")
@@ -1136,6 +1242,9 @@ def cmd_task_probe(args):
                     }
                 continue
             # Lease is healthy and fresh, yet task_key isn't in agent_tasks.
+            if exit_status is None and tkey in lease.get("active_keys", {}):
+                results[tid] = {"state": "unknown", "error": "waiting for first task heartbeat"}
+                continue
             if exit_status is not None:
                 results[tid] = {
                     "state": "dead",
@@ -1158,6 +1267,14 @@ def cmd_task_probe(args):
 
         # Lease is not running/healthy. Check if Slurm job itself is gone.
         slurm_alive = bool(job_id and job_id in user_jobs)
+        if slurm_alive and lease and lease.get("slurm_step_id") is not None:
+            # A step can end while the enclosing batch is still RUNNING.
+            # Require affirmative visibility of the batch before retrying.
+            if step_ids is False:
+                step_ids = _live_step_ids(args, user)
+            aliases = {job_id, str(lease.get("allocation_id") or job_id)}
+            if step_ids and any(j + ".batch" in step_ids for j in aliases):
+                slurm_alive = any(j + "." + str(lease["slurm_step_id"]) in step_ids for j in aliases)
         if not slurm_alive:
             results[tid] = {
                 "state": "dead",
@@ -1245,9 +1362,10 @@ def main():
     p_probe.add_argument("--partition", default="cpu")
     p_probe.add_argument("--cpus-per-slot", type=int, default=1)
     p_probe.add_argument("--max-total-cpus", type=int, default=48)
-    p_probe.add_argument("--max-jobs", type=int, default=8)
+    p_probe.add_argument("--max-jobs", type=int, default=0)
     p_probe.add_argument("--max-total-gpus", type=int, default=0)
     p_probe.add_argument("--gpu-enabled", action="store_true", default=False)
+    p_probe.add_argument("--batch-steps", action="store_true", default=False)
     p_probe.add_argument("--gpu-lease-cpus", type=int, default=8)
     p_probe.add_argument("--gpu-vram-mb", type=int, default=0)
 

@@ -148,10 +148,11 @@ def schedulable_windows_cpu_from_logical(logical_cores: int, info: dict) -> int:
     return max(1, declared or observed or 1)
 
 
-def _monitor_fields(raw: str) -> dict:
+def _monitor_fields(raw: str, *, include_gpus: bool = True) -> dict:
     """Keep optional display data independent of the Windows CPU budget."""
-    result = {"gpu_probe_error": "Windows GPU telemetry unavailable",
-              "process_probe_error": "Windows process telemetry unavailable"}
+    result = {"process_probe_error": "Windows process telemetry unavailable"}
+    if include_gpus:
+        result["gpu_probe_error"] = "Windows GPU telemetry unavailable"
     for line in raw.splitlines():
         if not line.startswith("WINDOWS_MONITOR "):
             continue
@@ -162,11 +163,11 @@ def _monitor_fields(raw: str) -> dict:
         if not isinstance(data, dict):
             continue
         gpus = data.get("monitor_gpus")
-        if (isinstance(gpus, list) and gpus and all(
+        if include_gpus and (isinstance(gpus, list) and gpus and all(
                 isinstance(g, dict) and isinstance(g.get("name"), str)
                 and all(type(g.get(key)) is int for key in
                         ("idx", "used_mb", "free_mb", "total_mb", "util_pct")) for g in gpus)):
-            result.pop("gpu_probe_error")
+            result.pop("gpu_probe_error", None)
             result["monitor_gpus"] = gpus
         rows = data.get("processes")
         if isinstance(rows, list) and all(
@@ -206,13 +207,17 @@ def cheap_windows_host_capacity(
 ) -> dict:
     """Return cheap Windows RAM/core counters without WMI/CIM."""
     python = str(info.get("windows_python") or "")
+    include_gpus = bool(info.get("windows_monitor_gpus", True))
     if info.get("windows_monitor") and re.fullmatch(r"[A-Za-z]:[\\/][\w.\\/-]+", python):
         # One Python process over SSH. The ordinary PowerShell capacity query
         # remains available even if Python or the display probe is unavailable.
         raw = b""
+        monitor_args = [python, "-I", "-B", "-"]
+        if not include_gpus:
+            monitor_args.append("--no-gpu")
         try:
             proc = deps.run_subprocess(
-                deps.ssh_base_args(name) + [python, "-I", "-B", "-"],
+                deps.ssh_base_args(name) + monitor_args,
                 input=Path(__file__).with_name("monitor.py").read_bytes(),
                 capture_output=True, timeout=max(timeout_s, 12),
             )
@@ -224,7 +229,7 @@ def cheap_windows_host_capacity(
         out = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else raw
         cap = _parse_cheap_capacity_output(out)
         if cap and cap["logical_cpu"] > 0 and cap["total_ram_mb"] > 0:
-            cap["monitor"] = _monitor_fields(out)
+            cap["monitor"] = _monitor_fields(out, include_gpus=include_gpus)
             return cap
 
     try:
@@ -234,7 +239,7 @@ def cheap_windows_host_capacity(
         if rc == 0:
             cap = _parse_cheap_capacity_output(out)
             if cap and info.get("windows_monitor"):
-                cap["monitor"] = _monitor_fields("")
+                cap["monitor"] = _monitor_fields("", include_gpus=include_gpus)
             return cap
     except TransportBusy:
         raise

@@ -252,3 +252,23 @@ def test_summarize_task_for_resource_log_includes_resume_flags():
     assert summary["ram_pressure_mb"] == 600
     assert summary["incremental_result_resume"] is True
     assert summary["evict_loss_protected"] is True
+
+
+def test_is_oom_like_forensics_ignores_speculative_mid_init_oom_prose():
+    speculative = {
+        "reason": (
+            "Slurm lease task exit-status sentinel recorded rc=1; "
+            "never entered training: lifetime 35532s but peak_vram=0 and no "
+            "training markers in log tail (likely OOM/silent-kill mid-init)"
+        ),
+        "description": "Batch vision pipeline shard s07",
+        "progress": {"failure_stage": "mid_training_or_after_progress"},
+    }
+    real_oom = {
+        "reason": "Slurm lease task exit-status sentinel recorded rc=1; full_log_err_pattern: CUDA out of memory",
+        "description": "Batch vision pipeline shard s07",
+        "progress": {"failure_stage": "mid_training_or_after_progress"},
+    }
+
+    assert is_oom_like_forensics(speculative) is False
+    assert is_oom_like_forensics(real_oom) is True

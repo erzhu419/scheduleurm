@@ -533,6 +533,7 @@ def run_on(
             capture_output=True,
             timeout=timeout,
             text=True,
+            errors="replace",
         )
     else:
         deadline = None if timeout is None else time.monotonic() + timeout

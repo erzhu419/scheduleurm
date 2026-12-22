@@ -233,3 +233,28 @@ def test_reserve_inflight_vram_keeps_explicit_peak_after_progress():
     assert gpu["reserved_vram_mb"] == 10100
     assert gpu["used_mb"] == 10669
     assert gpu["free_mb"] == 1619
+
+
+def test_reconcile_aggregate_only_vram_preserves_positive_peak_vram_during_idle_gap():
+    state = {"tasks": [
+        {
+            "id": "t_gap",
+            "status": "running",
+            "node": "node007",
+            "gpu_idx": 3,
+            "current_vram_mb": 0,
+            "peak_vram_mb": 9097,
+        },
+    ]}
+    nodes = [{"name": "node007", "alive": True, "gpus": [{"idx": 3, "observed_used_mb": 1}]}]
+
+    changed = reconcile_aggregate_only_vram(
+        state,
+        nodes,
+        deps=AggregateVramReconcileDeps(is_slurm_managed=lambda task: False),
+    )
+
+    assert changed == 1
+    assert state["tasks"][0]["current_vram_mb"] == 0
+    assert state["tasks"][0]["peak_vram_mb"] == 9097
+    assert state["tasks"][0]["vram_estimation_source"] == "aggregate_observed_zero"

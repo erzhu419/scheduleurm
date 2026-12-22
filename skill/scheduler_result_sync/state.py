@@ -10,6 +10,11 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from .backlog import pending_task, pending_tasks, result_destinations, store_records
+from .disk_guard import check_local_disk_space, low_disk_waiting
+
+
+def _sync_waiting(msg: str) -> bool:
+    return transport_waiting(msg) or low_disk_waiting(msg)
 
 
 @dataclass(frozen=True)
@@ -30,6 +35,9 @@ class ResultSyncDeps:
     getpid: Callable[[], int] = lambda: 0
     pid_alive: Callable[[int], bool] = lambda _pid: False
     archive_file: Optional[Path] = None
+    result_sync_min_free_gb: float = 0.0
+    result_sync_host_check_paths: tuple[str, ...] = ()
+    result_sync_disk_check: Optional[Callable[[Optional[str]], tuple[bool, str]]] = None
 
 
 def _notify(deps: ResultSyncDeps, event_type: str, payload: dict) -> None:
@@ -207,7 +215,7 @@ def _commit_results(results: list[tuple[str, bool, str]], deps: ResultSyncDeps) 
                 task["result_sync_error"] = None
             else:
                 task["result_sync_error"] = msg[:300]
-                if not transport_waiting(msg):
+                if not _sync_waiting(msg):
                     task["result_sync_attempts"] = int(task.get("result_sync_attempts") or 0) + 1
             if cold:
                 if ok or int(task.get("result_sync_attempts") or 0) >= deps.result_sync_max_attempts:
@@ -225,6 +233,24 @@ def sync_completed_results_outside_lock(
     *,
     deps: ResultSyncDeps,
 ) -> None:
+    if deps.result_sync_disk_check is not None:
+        ok_disk, disk_msg = deps.result_sync_disk_check(None)
+    elif float(deps.result_sync_min_free_gb or 0.0) > 0.0:
+        ok_disk, disk_msg = check_local_disk_space(
+            None,
+            min_free_gb=deps.result_sync_min_free_gb,
+            extra_check_paths=deps.result_sync_host_check_paths,
+        )
+    else:
+        ok_disk, disk_msg = True, ""
+    if not ok_disk:
+        _notify(
+            deps,
+            "result_sync_waiting",
+            {"reason": "low_disk", "msg": disk_msg[:200]},
+        )
+        return
+
     limit = (
         deps.result_sync_max_per_cycle
         if max_candidates is None
@@ -252,7 +278,7 @@ def sync_completed_results_outside_lock(
         _notify(
             deps,
             ("result_sync_done" if ok else "result_sync_waiting"
-             if transport_waiting(msg) else "result_sync_failed"),
+             if _sync_waiting(msg) else "result_sync_failed"),
             {
                 "task_id": candidate["id"],
                 "result_dir": candidate["result_dir"],

@@ -435,3 +435,99 @@ def test_detect_oom_kills_local_flips_incomplete_done_task():
     assert state["tasks"][0]["status"] == "failed"
     assert state["tasks"][0]["_diagnosis"]["is_crash"] is True
     assert state["tasks"][1]["status"] == "done"
+
+
+def test_nonzero_exit_scans_full_log_for_hard_fail_outside_tail_local_and_remote(tmp_path: Path):
+    log = tmp_path / "batch.log"
+    # Earlier episode OOM followed by >4KB of clean progress output for later episodes.
+    log.write_text(
+        "ep_541 failed:\ntorch.OutOfMemoryError: CUDA out of memory. Tried to allocate 1.98 GiB.\n"
+        + ("propagate in video: 100%|##########| 18/18\n" * 200)
+        + '{"sheets": 1, "directory": "/tmp/ep_484/sheets"}\n',
+        encoding="utf-8",
+    )
+
+    diag_fail = diagnose_terminal(
+        _task(log_path=str(log), exit_code=1, started_at=0.0, finished_at=35531.0),
+        deps=_deps(),
+    )
+    assert diag_fail["is_crash"] is True
+    assert "full_log_err_pattern:" in diag_fail["reason"]
+    assert "CUDA out of memory" in diag_fail["reason"]
+
+    # Zero exit must NOT trigger full-log hard-failure scan (recovered fallback OOM).
+    log_ok = tmp_path / "batch_ok.log"
+    log_ok.write_text(
+        "recovered: CUDA out of memory; retried with smaller batch\n"
+        + ("step ok\n" * 700)
+        + "DONE\n",
+        encoding="utf-8",
+    )
+    diag_ok = diagnose_terminal(
+        _task(log_path=str(log_ok), exit_code=0, started_at=0.0, finished_at=35531.0),
+        deps=_deps(),
+    )
+    assert diag_ok["is_crash"] is False
+    assert diag_ok["success_marker"] == "DONE"
+
+    # Remote Linux host uses grep -F -m 5 when tail has no crash marker.
+    run_calls = []
+    remote_diag = diagnose_terminal(
+        _task(node="remote", log_path="/remote/t100.log", exit_code=1, started_at=0.0, finished_at=35531.0),
+        deps=_deps(
+            run_calls=run_calls,
+            run_outputs=[
+                (0, '{"sheets": 1}\n___SZ___1392540\n', ""),
+                (0, "torch.OutOfMemoryError: CUDA out of memory.\n", ""),
+            ],
+        ),
+    )
+    assert remote_diag["is_crash"] is True
+    assert "full_log_err_pattern:" in remote_diag["reason"]
+    assert "CUDA out of memory" in remote_diag["reason"]
+    assert any("grep -F -m 5" in call[1] for call in run_calls)
+
+
+def test_batched_nonzero_exit_without_tail_error_defers_to_deep_diagnosis():
+    run_calls = []
+    task = _task(
+        node="remote",
+        exit_code=1,
+        started_at=0.0,
+        finished_at=35531.0,
+        _terminal_batch_probe_only=True,
+        _terminal_evidence={
+            "log_path": "/tmp/t.log",
+            "tail": "ep_484 DONE\n",
+            "log_size": 1392540,
+            "artifact_checked": True,
+        },
+    )
+
+    diag = diagnose_terminal(task, deps=_deps(run_calls=run_calls))
+
+    assert diag["needs_deep_terminal_diagnosis"] is True
+    assert run_calls == []
+
+
+def test_progress_evidence_avoids_never_entered_training_misdiagnosis(tmp_path: Path):
+    log = tmp_path / "prog.log"
+    log.write_text(("custom pipeline frame output\n" * 40), encoding="utf-8")
+
+    diag = diagnose_terminal(
+        _task(
+            log_path=str(log),
+            peak_vram_mb=0,
+            started_at=0.0,
+            finished_at=35532.0,
+            last_progress_line="propagate in video: 100%|##########| 18/18 [00:01<00:00]",
+            runtime_current_unit=18,
+            runtime_total_units=18,
+        ),
+        deps=_deps(),
+    )
+
+    assert diag["is_crash"] is True
+    assert "never entered training" not in diag["reason"]
+    assert "likely OOM" not in diag["reason"]
+    assert "execution progress observed" in diag["reason"]

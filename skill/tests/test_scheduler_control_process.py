@@ -79,3 +79,13 @@ def test_display_reader_is_a_control_process_not_an_external_workload():
     assert not control.is_scheduler_control_cmdline(
         "python3 /other/project/scheduler_tui_snapshot.py data.json", **common,
     )
+
+
+def test_lease_agents_are_control_processes_but_their_workloads_are_not():
+    common = dict(scheduler_file=SCHEDULER_FILE, control_subcommands=SUBCOMMANDS, path_markers=MARKERS)
+    for command in ("python3 /work/.slurm_leases/lease_agent.py --lease-dir /work/leases/1",
+                    "/env/bin/python -B -u /user/scripts/scheduleurm-step/step_agent.py 2 client hash"):
+        assert control.is_scheduler_control_cmdline(command, **common)
+    assert not control.is_scheduler_control_cmdline("python3 /other/step_agent.py 1", **common)
+    assert not control.is_scheduler_control_cmdline(
+        "python3 -m worker --path /work/.slurm_leases/lease_agent.py --lease-dir x", **common)

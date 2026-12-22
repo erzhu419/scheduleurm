@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any, Mapping, Optional
 
 from scheduler_cpu.capacity import reserved_cpu_slots_for_task
-from scheduler_cpu.lease_capacity import debit_lease
+from scheduler_cpu.lease_capacity import debit_lease, gpu_lease_slots
 
 
 def _ns(namespace: Mapping[str, Any], name: str) -> Any:
@@ -116,8 +116,9 @@ def build_dispatch_runtime_exports(namespace: dict[str, Any]) -> dict[str, Any]:
                 else task.get("cpu_cores", _ns(namespace, "DEFAULT_CPU_CORES"))
             )
             if node_state.get("slurm_lease_active"):
-                cpu_debit = reserved_cpu_slots_for_task(task, default_cpu_cores=1)
-                debit_lease(nodes, node_state, cpu_debit)
+                cpu_debit = (gpu_lease_slots(task) if task.get("gpu_idx") is not None
+                             else reserved_cpu_slots_for_task(task, default_cpu_cores=1))
+                debit_lease(nodes, node_state, cpu_debit, gpu_idx=task.get("gpu_idx"))
             node_state["free_cpu"] = max(0, node_state.get("free_cpu", 0) - cpu_debit)
             if "cpu_slot_reserved" in node_state:
                 node_state["cpu_slot_reserved"] = int(

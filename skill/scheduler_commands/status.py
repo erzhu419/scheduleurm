@@ -8,6 +8,8 @@ import time
 from dataclasses import dataclass
 from typing import Any, Callable
 
+from scheduler_node.reporting import display_gpus, gpu_monitor_label, gpu_util_text
+
 
 STATUS_COMPACT_KEYS = (
     "id", "status", "description", "project", "signature", "node", "gpu_idx",
@@ -176,17 +178,17 @@ def cmd_status(args, *, deps: StatusCommandDeps) -> None:
             print(f"  {display_name:11s} DOWN ({node.get('error','?')})")
             continue
         gpu_parts = []
-        for gpu in node.get("gpus") or node.get("monitor_gpus") or []:
+        for gpu in display_gpus(node):
             mem_pct = int(round(100 * gpu["used_mb"] / max(gpu["total_mb"], 1)))
             gpu_parts.append(
                 f"GPU{gpu['idx']}={deps.format_mem_gb(gpu['used_mb'])}/"
                 f"{deps.format_mem_gb(gpu['total_mb'])}"
                 f"(free={deps.format_mem_gb(gpu.get('free_mb', 0))}, "
-                f"mem:{mem_pct}%, util:{gpu['util_pct']}%)"
+                f"mem:{mem_pct}%, util:{gpu_util_text(gpu)})"
             )
         gpu_str = ", ".join(gpu_parts)
         if node.get("monitor_gpus") and not node.get("gpus"):
-            gpu_str += " (GPU monitor only)"
+            gpu_str += f" (GPU {gpu_monitor_label(node)})"
         elif node.get("gpu_probe_error") and not gpu_parts:
             gpu_str = "GPU probe failed"
         load = node.get("loadavg", 0)

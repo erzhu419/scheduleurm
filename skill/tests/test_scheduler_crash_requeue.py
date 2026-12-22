@@ -483,3 +483,49 @@ def test_cancelled_retry_descendant_suppresses_new_retry():
     assert requeue_after_crash(parent, state, deps=_deps(cancelled_descendant=True)) is None
     assert len(state["tasks"]) == 1
     assert "cancelled by the user" in parent["last_block_reason"]
+
+
+def test_long_running_app_nonzero_exit_unknown_escalates_without_retry():
+    parent = _task(
+        exit_code=1,
+        started_at=100.0,
+        finished_at=35631.0,
+        _diagnosis={
+            "is_crash": True,
+            "reason": "Slurm lease task exit-status sentinel recorded rc=1; execution progress observed",
+            "tail": '{"sheets": 1}',
+            "lifetime_s": 35531,
+        },
+    )
+    state = {"tasks": [parent], "next_id": 10}
+    escalations = []
+
+    new_id = requeue_after_crash(
+        parent,
+        state,
+        deps=_deps(category="UNKNOWN", escalations=escalations),
+    )
+
+    assert new_id is None
+    assert parent["failure_category"] == "APP_NONZERO_EXIT"
+    assert escalations == [("tParent", "APP_NONZERO_EXIT", parent["_diagnosis"])]
+    assert len(state["tasks"]) == 1
+
+
+def test_long_running_signal_kill_or_missing_exit_code_still_requeues():
+    for exit_code in (137, 143, None):
+        parent = _task(
+            exit_code=exit_code,
+            started_at=100.0,
+            finished_at=35631.0,
+            _diagnosis={
+                "is_crash": True,
+                "reason": "terminated mid-execution",
+                "tail": "running",
+                "lifetime_s": 35531,
+            },
+        )
+        state = {"tasks": [parent], "next_id": 10}
+        new_id = requeue_after_crash(parent, state, deps=_deps(category="UNKNOWN"))
+        assert new_id == "t0010", f"expected retry for exit_code={exit_code}"
+        assert len(state["tasks"]) == 2

@@ -121,6 +121,7 @@ def build_sudo_cpu_batch_probe_deps(namespace: Mapping[str, Any]) -> SudoCpuBatc
 def build_slurm_lease_probe_deps(namespace: Mapping[str, Any]) -> SlurmLeaseProbeDeps:
     time_mod = _ns(namespace, "time")
     return SlurmLeaseProbeDeps(
+        load_probe_cache=namespace.get("_load_node_probe_cache"),
         node_configs=_ns(namespace, "NODES"),
         run_on=_ns(namespace, "run_on"),
         now=time_mod.time,

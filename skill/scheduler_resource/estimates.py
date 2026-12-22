@@ -773,7 +773,11 @@ def refresh_queued_resource_estimates(
         learned_vram = indexed_learned_estimate(t, "vram")
         # A live task from this exact resource family reflects the current
         # code/configuration and therefore supersedes older history.
-        if live_vram:
+        if t.get("gpu_phase_group") and t.get("est_vram_mb_explicit"):
+            # The phase lock and peer allowance were sized for this peak.
+            # A detector snapshot does not measure the later model stage.
+            pass
+        elif live_vram:
             _apply_live_family_estimate(
                 t,
                 "est_vram_mb",

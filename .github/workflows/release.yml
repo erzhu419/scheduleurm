@@ -57,6 +57,23 @@ jobs:
           PYTHONPATH=. /tmp/scheduleurm-release-venv/bin/python -m pytest -q \
             skill/tests/test_public_node_config.py \
             skill/tests/test_scheduler_slurm_lease.py \
+            skill/tests/test_scheduler_slurm_lease_discovery.py \
+            skill/tests/test_scheduler_slurm_lease_exit_status.py \
+            skill/tests/test_scheduler_lease_capacity.py \
+            skill/tests/test_unlimited_lease_jobs.py \
+            skill/tests/test_batch_gpu_offers.py \
+            skill/tests/test_batch_step_broker.py \
+            skill/tests/test_gpu_lease_elastic_cpu.py \
+            skill/tests/test_gpu_phase_lease.py \
+            skill/tests/test_scheduler_gpu_profiles.py \
+            skill/tests/test_scheduler_result_sync_disk_guard.py \
+            skill/tests/test_scheduler_crash_requeue.py \
+            skill/tests/test_scheduler_terminal_diagnosis.py \
+            skill/tests/test_scheduler_terminal_snapshot.py \
+            skill/tests/test_scheduler_resource_accounting.py \
+            skill/tests/test_scheduler_resource_forensics.py \
+            skill/tests/test_scheduler_sudo_cpu_probe.py \
+            skill/tests/test_scheduler_windows_probe.py \
             skill/tests/test_tui_codex_panel.py \
             skill/tests/test_tui_layout.py \
             skill/tests/test_windows_codex_*.py \

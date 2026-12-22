@@ -110,6 +110,14 @@ def _apply_snapshot_result_artifacts(
         pass
 
 
+def _requires_verified_worker_exit(task: dict) -> bool:
+    # Step 0 is a real Slurm step. An enclosing allocation's status cannot
+    # establish that a worker finished, even for an unpaired workload.
+    return task.get("lease_slurm_step_id") is not None or bool(
+        task.get("lease_id") and task.get("gpu_phase_group") and task.get("exit_status_token")
+    )
+
+
 def handle_unknown_probe_result(
     task: dict,
     state: dict,
@@ -120,6 +128,14 @@ def handle_unknown_probe_result(
 ) -> None:
     """Apply the conservative unknown-probe path for one running task."""
     deps.mark_probe_unknown(task, res)
+    if _requires_verified_worker_exit(task):
+        # Without a conclusive probe, neither cached log markers nor the
+        # node-down timeout can safely finish the task or start a replacement.
+        _clear_unknown_terminal_diagnosis_deferred(task)
+        if task.get("exit_code") is None:
+            task.pop("terminal_transition_deferred", None)
+            task.pop("terminal_transition_deferred_at", None)
+        return
     if not task.get("reroute_on_node_down"):
         return
     try:
@@ -341,6 +357,9 @@ def handle_dead_probe_result(task: dict, state: dict, res: dict,
             task.pop(key, None)
         return
     terminal_ok = res.get("terminal_ok")
+    missing_worker_exit = _requires_verified_worker_exit(task) and terminal_ok is None
+    if missing_worker_exit:
+        terminal_ok = False
     terminal_snapshot_supplied = terminal_diagnostics is not None
     precomputed_terminal = (terminal_diagnostics or {}).get(str(task.get("id") or ""))
     if not deps.terminal_diagnostic_matches(task, precomputed_terminal):
@@ -411,6 +430,9 @@ def handle_dead_probe_result(task: dict, state: dict, res: dict,
     terminal_reason = res.get("terminal_reason") or (
         f"legacy external scheduler terminal state {backend_state}" if backend_state else ""
     )
+    if missing_worker_exit and not res.get("terminal_cancelled"):
+        kind = "Slurm step" if task.get("lease_slurm_step_id") is not None else "paired GPU lease"
+        terminal_reason = f"{kind} ended without a verified worker exit status"
     if res.get("terminal_cancelled"):
         deps.mark_user_cancelled(
             task,

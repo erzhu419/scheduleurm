@@ -372,7 +372,11 @@ def build_crash_forensics_payload(
 
 
 def is_oom_like_forensics(payload: dict) -> bool:
-    text = " ".join(str(payload.get(k) or "") for k in ("reason", "description"))
+    reason = str(payload.get("reason") or "")
+    # Do not treat speculative mid-init diagnosis prose ("likely OOM/silent-kill mid-init")
+    # as confirmed OOM evidence; real OOMs match explicit OOM/memory-exhaustion markers.
+    cleaned_reason = reason.replace("(likely OOM/silent-kill mid-init)", "")
+    text = f"{cleaned_reason} {payload.get('description') or ''}"
     progress = payload.get("progress") or {}
     text += " " + str(progress.get("failure_stage") or "")
     return any(

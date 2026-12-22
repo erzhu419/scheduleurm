@@ -28,6 +28,13 @@ def is_scheduler_control_cmdline(
     subcommands = {str(x) for x in control_subcommands}
     markers = tuple(str(x) for x in path_markers)
     for i, part in enumerate(parts[:-1]):
+        if os.path.basename(parts[0]).startswith("python") and all(
+                arg in ("-B", "-u") for arg in parts[1:i]):
+            if part.endswith("/.slurm_leases/lease_agent.py") and "--lease-dir" in parts:
+                return True
+            if (part.endswith("/step_agent.py") and "/scripts/scheduleurm-" in part
+                    and parts[i + 1].isdigit()):
+                return True
         if os.path.basename(part) == "scheduler_tui_snapshot.py":
             norm = os.path.normpath(part)
             if (os.path.dirname(norm) == os.path.dirname(self_path)

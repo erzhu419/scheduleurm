@@ -4,8 +4,10 @@
 
 ## 重要更新（@VERSION@）
 
-- **终端布局**。节点表按窗口宽度排布。四卡节点分行时，续行标明 GPU 编号。按 `n` 查看完整的 Slurm 和 GPU 信息，按 `b` 显示或隐藏账号面板。
-- **Windows 原生账号面板**。无需 WSL、Node.js 或单独安装 Python。旧版 WSL 联动仍可选用。
+- **Slurm 租约与 GPU 调度增强**：默认取消客户端侧 8 作业上限（`slurm_lease_max_jobs` 默认 `0`，交由 Slurm 自身 `MaxJobs`/QoS 管控）；支持可选单卡 Batch Step 按需共享（`slurm_lease_batch_steps`）、GPU 租约弹性 CPU 核数（`gpu_step_cpu_cores`）、可选用户自定义阶段共享配置（`gpu_profiles.json`），以及 `gzip` + SHA-256 校验脚本部署。
+- **全卡 GPU 实时监控与 TUI 优化**：Slurm GPU 节点可开启 `slurm_gpu_telemetry_probe: true` 展示整机全部物理 GPU 的显存与 10 秒平均利用率（清晰标注 `outside lease` 外部占用卡）；Windows CPU 节点可设 `windows_monitor_gpus: false` 跳过亮机卡探测，把界面位置留给真正算力卡。
+- **故障诊断、防误重投与防爆盘**：修复任务显存峰值在短暂空闲间隙被清零的问题；非零退出时自动全日志扫描硬错误并避免把已有进度的长任务误判为 OOM 盲目重投（升级为 `APP_NONZERO_EXIT` 告警）；结果回传新增低磁盘保护（默认保留 `20 GB`）与大型临时缓冲默认排除规则；切片 UTF-8 日志解码改用容错替换。
+- **终端布局与 Windows 原生账号面板**：节点表按窗口宽度自适应排布（四卡分行标明 GPU 编号，按 `n` 查看详情，按 `b` 切换账号面板），保留完整的原生 Windows 账号路由（无需 WSL、Node.js 或单独安装 Python，旧版 WSL 联动仍可选用）。
 
 ## 调度与安装功能
 

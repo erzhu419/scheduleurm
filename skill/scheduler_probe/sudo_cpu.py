@@ -11,6 +11,7 @@ import subprocess
 from dataclasses import dataclass
 from typing import Any, Callable
 
+from .node import _GPU_QUERY, _parse_gpus
 from .processes import parse_process_snapshot, process_probe_command
 
 
@@ -31,6 +32,32 @@ def _find_login_node(node_configs: dict) -> tuple[str | None, dict]:
     return None, {}
 
 
+def _lease_gpu_telemetry_probe_command(info: dict) -> str:
+    nvsmi = str(info.get("nvidia_smi_path") or info.get("nvidia_smi") or "nvidia-smi")
+    ld_path = str(((info.get("launch_extra_env") or {}).get("LD_LIBRARY_PATH")) or "").strip()
+    prefix = (
+        f'export LD_LIBRARY_PATH={shlex.quote(ld_path)}"${{LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}}"; '
+        if ld_path else ""
+    )
+    return (
+        prefix
+        + f"_sched_smi={shlex.quote(nvsmi)}; "
+        + _GPU_QUERY
+        + 'for i in 1 2; do [ -n "$_sched_smi" ] || break; sleep 0.1; '
+        + '"$_sched_smi" --query-gpu=index,utilization.gpu --format=csv,noheader,nounits 2>/dev/null; '
+        + "echo '---SAMPLE---'; done; echo '===SEP==='; "
+        + process_probe_command(None)
+    )
+
+
+def _parse_lease_gpu_telemetry(body: str) -> list[dict]:
+    gpu_section = body.partition("===SCHEDULEURM_PROCESSES===")[0]
+    parts = gpu_section.split("===SEP===")
+    if not parts:
+        return []
+    return _parse_gpus(parts[0], parts[1] if len(parts) > 1 else "")
+
+
 @control_transport()
 def with_lease_process_snapshots(nodes: list, *, node_configs: dict, run_on: Callable) -> list:
     """Enrich display rows without mutating Slurm's published capacity."""
@@ -39,15 +66,20 @@ def with_lease_process_snapshots(nodes: list, *, node_configs: dict, run_on: Cal
     if not login_name or not user or user == "root" or not login.get("host") or login.get("retired"):
         return nodes
     names = []
+    gpu_names = set()
     for node in nodes:
         name = node.get("name", "")
         info = node_configs.get(name) or {}
         if not node.get("alive") or node.get("transport_waiting") or not node.get("slurm_lease_active"):
             continue
-        if not info.get("slurm_lease") or not info.get("slurm_process_probe") or info.get("retired"):
+        if not info.get("slurm_lease") or info.get("retired"):
             continue
-        if (info.get("host") == login["host"] and info.get("ssh_user") == user
-                and info.get("slurm_lease_node") == name and re.fullmatch(r"node00[1-6]", name)):
+        if info.get("host") != login["host"] or info.get("ssh_user") != user or info.get("slurm_lease_node") != name:
+            continue
+        if info.get("slurm_gpu_telemetry_probe"):
+            names.append(name)
+            gpu_names.add(name)
+        elif info.get("slurm_process_probe") and re.fullmatch(r"node00[1-6]", name):
             names.append(name)
     if not names:
         return nodes
@@ -55,8 +87,19 @@ def with_lease_process_snapshots(nodes: list, *, node_configs: dict, run_on: Cal
     # One login connection. Bash process substitutions run concurrently and
     # cat serializes the complete outputs, including large process lists.
     probe = shlex.join(["su", user, "-s", "/bin/bash", "-c", process_probe_command()])
-    command = f"probe={shlex.quote(probe)}; cat " + " ".join(
-        f'<(body=$(timeout -k 1s 6s sudo -n /usr/bin/ssh {name} "$probe" </dev/null); '
+    var_defs = [f"probe={shlex.quote(probe)}"]
+    host_vars = {}
+    for idx, name in enumerate(names):
+        if name in gpu_names:
+            info = node_configs.get(name) or {}
+            gprobe = shlex.join(["su", user, "-s", "/bin/bash", "-c", _lease_gpu_telemetry_probe_command(info)])
+            vname = f"gprobe_{idx}"
+            var_defs.append(f"{vname}={shlex.quote(gprobe)}")
+            host_vars[name] = vname
+        else:
+            host_vars[name] = "probe"
+    command = "; ".join(var_defs) + "; cat " + " ".join(
+        f'<(body=$(timeout -k 1s 6s sudo -n /usr/bin/ssh {name} "${host_vars[name]}" </dev/null); '
         f"printf '\\n__SCHED_NODE_BEGIN__ {name}\\n%s\\n__SCHED_NODE_END__ {name} %s\\n' "
         '"$body" "$?")'
         for name in names
@@ -73,12 +116,22 @@ def with_lease_process_snapshots(nodes: list, *, node_configs: dict, run_on: Cal
             if status != "0":
                 extra[name] = {"process_probe_error": f"process snapshot rc={status}"}
                 continue
+            row_extra = {}
+            if name in gpu_names:
+                cards = _parse_lease_gpu_telemetry(body)
+                if cards:
+                    row_extra["monitor_gpus"] = cards
             try:
                 snapshot = parse_process_snapshot(body)
             except TypeError:
-                continue
+                snapshot = {}
             if isinstance(snapshot.get("process_snapshot", {}).get("processes"), list):
-                extra[name] = snapshot
+                row_extra.update(snapshot)
+            elif not row_extra:
+                continue
+            else:
+                row_extra["process_probe_error"] = "process snapshot unavailable"
+            extra[name] = row_extra
     return [{**node, **extra.get(node.get("name"), {})} for node in nodes]
 
 

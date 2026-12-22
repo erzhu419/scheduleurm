@@ -46,17 +46,20 @@ is required.
 | `slurm_lease_max_total_cpus` | Total CPU budget cap across the account's Slurm jobs (`0` = uncapped; defaults to `48` only for `research` QoS, else `0`) |
 | `slurm_lease_max_lease_cpus` | Maximum CPUs in a single Slurm lease job (defaults to `slurm_lease_max_total_cpus` or `48`) |
 | `slurm_lease_cpus_per_slot` | Slurm CPUs allocated per Scheduleurm CPU slot (default: `1`) |
-| `slurm_lease_max_jobs` | Maximum concurrent active Slurm jobs allowed for this account (default: `8`) |
+| `slurm_lease_max_jobs` | Optional client-side concurrent Slurm job cap (`0` = uncapped by client, letting Slurm enforce `MaxJobs`; default: `0`) |
 | `slurm_lease_chunk_cpus` | Minimum CPU chunk size when creating a new Slurm lease job (default: `8`) |
 | `slurm_lease_idle_timeout_s` | Seconds an empty lease waits before exiting cleanly (default: `180`, min `30`) |
 | `slurm_lease_gpus_enabled` | Set `true` to enable GPU Slurm leases (`--gres=gpu`) on a GPU compute node |
+| `slurm_lease_batch_steps` | Set `true` to allow demand-driven `srun` GPU step sharing on eligible single-GPU Slurm batch allocations (default: `false`) |
 | `slurm_lease_gpu_gres` | Slurm GRES resource name for GPU leases (default: `gpu`, passed as `--gres=<name>:1`) |
 | `slurm_lease_gpu_lease_cpus` | CPUs requested alongside each 1-GPU Slurm lease (default: `8`) |
 | `slurm_lease_gpu_vram_mb` | Nominal VRAM per GPU in MB before the first live `nvidia-smi` sample (e.g. `11264`) |
 | `slurm_lease_gpu_monitor_only` | Set `true` to monitor GPUs without auto-dispatching GPU tasks (useful if node CUDA userspace driver is broken) |
+| `slurm_gpu_telemetry_probe` | Set `true` (with `slurm_process_probe`) to display live VRAM/utilization for all physical GPUs on a Slurm GPU host |
 | `slurm_lease_max_total_gpus` | Total GPU budget cap across the account's Slurm jobs (`0` = uncapped) |
 | `slurm_lease_root` | Shared NFS directory for lease coordination (defaults to `<remote_workspace_root>/.slurm_leases` or `~/scheduleurm_work/.slurm_leases`) |
 | `slurm_bin_dir` | Optional Slurm `bin` directory on the login node (auto-discovers `$PATH` and `/cm/shared/apps/slurm/*/bin` when omitted) |
+| `windows_monitor_gpus` | On Windows hosts with `windows_monitor: true`, set `false` to skip GPU probing (`--no-gpu`) and omit display-only GPUs from `tui-top` |
 
 ### Slurm Lease Nodes (Zero-Sudo HPC — CPU & GPU)
 
@@ -91,8 +94,13 @@ client; using the default location avoids per-process environment configuration.
 ## Runtime Settings
 
 Scheduler-wide defaults are in `skill/scheduler_config.py`; supported
-`SCHEDULEURM_*` environment settings are read there. The source is modular:
-the CLI and MCP both load the same modules and algorithm layer.
+`SCHEDULEURM_*` environment settings are read there, including:
+
+- `SCHEDULEURM_RESULT_SYNC_MIN_FREE_GB` (default `20.0`, set `0` to disable): pauses remote result sync before burning retry attempts when local disk free space falls below the threshold.
+- `SCHEDULEURM_RESULT_SYNC_EXCLUDE_PATTERNS` (default `replay_buffer*.npz,*.replay_buffer.npz*`, set `none` to disable): comma-separated `rsync --exclude` patterns for result sync.
+- `SCHEDULEURM_GPU_PROFILES_FILE` (default `~/.claude/scheduler/gpu_profiles.json`): optional JSON file defining user GPU phase-sharing profiles (`cmd_contains`/`cmd_regex`, `gpu_phase_group`, `gpu_phase_peer_mb`, `est_vram_mb`, `gpu_step_cpu_cores`, `gpu_phase_threads_env`).
+
+The source is modular: the CLI and MCP both load the same modules and algorithm layer.
 
 `./install.sh` defaults to symlinking the repository. `./install.sh --copy`
 installs a snapshot of the skill, algorithms and simulation helpers.

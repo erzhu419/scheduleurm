@@ -179,6 +179,10 @@ def terminal_diagnostics_snapshot_outside_lock(
         ):
             slow_tasks.append(task)
             continue
+        if res.get("exit_code") is not None and task.get("exit_code") is None:
+            task["exit_code"] = res.get("exit_code")
+        if res.get("backend_finished_at") is not None:
+            task.setdefault("finished_at", res.get("backend_finished_at"))
         task.setdefault("finished_at", deps.now())
         task["_terminal_evidence"] = evidence
         task["_terminal_batch_probe_only"] = True
@@ -217,6 +221,10 @@ def terminal_diagnostics_snapshot_outside_lock(
             break
         tid = str(task.get("id") or "")
         res = probe_results.get(tid) or {}
+        if res.get("exit_code") is not None and task.get("exit_code") is None:
+            task["exit_code"] = res.get("exit_code")
+        if res.get("backend_finished_at") is not None:
+            task.setdefault("finished_at", res.get("backend_finished_at"))
         task.setdefault("finished_at", deps.now())
         payload = {
             "fingerprint": terminal_diagnostic_fingerprint(task),

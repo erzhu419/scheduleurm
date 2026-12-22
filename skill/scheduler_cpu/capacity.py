@@ -120,12 +120,34 @@ def declared_cpu_slot_floor(task: dict) -> int:
     return max(floors or [0])
 
 
-def reserved_cpu_slots_for_task(task: dict, *, default_cpu_cores: int) -> int:
+def _positive_slot_count(value: object) -> int:
+    """Reject booleans and fractional values instead of truncating a CPU request."""
+    if isinstance(value, str) and value.strip().isdecimal():
+        try:
+            value = int(value)
+        except ValueError:
+            return 0
+    return value if type(value) is int and value > 0 else 0
+
+
+def reserved_cpu_slots_for_task(
+    task: dict, *, default_cpu_cores: int, gpu_lease: bool = False,
+) -> int:
     try:
         current = int((task or {}).get("cpu_cores") or default_cpu_cores)
     except Exception:
         current = default_cpu_cores
-    return max(0, current, declared_cpu_slot_floor(task))
+    slots = max(0, current, declared_cpu_slot_floor(task))
+    task = task or {}
+    step = _positive_slot_count(task.get("gpu_step_cpu_cores"))
+    if not step or task.get("est_vram_mb") == 0 or task.get("cpu_fallback_selected"):
+        return slots
+    # A queued task still needs its full allotment on non-lease hosts. Once
+    # launched, count the actual cpuset even if its requested size changes.
+    if (task.get("status") in ("running", "launching")
+            and task.get("gpu_idx") is not None and task.get("lease_id")):
+        return _positive_slot_count(task.get("lease_reserved_slots")) or min(slots, step)
+    return min(slots, step) if gpu_lease else slots
 
 
 def cpu_startup_grace_s_for_task(

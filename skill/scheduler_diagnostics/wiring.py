@@ -82,6 +82,7 @@ def build_terminal_diagnosis_deps(namespace: Mapping[str, Any]) -> TerminalDiagn
         terminal_final_model_success=_ns(namespace, "_terminal_final_model_success"),
         terminal_result_artifact_success=_ns(namespace, "_terminal_result_artifact_success"),
         now=time_mod.time,
+        scan_windows_log_for_patterns=namespace.get("_scan_windows_log_for_patterns"),
     )
 
 

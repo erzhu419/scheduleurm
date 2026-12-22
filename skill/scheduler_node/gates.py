@@ -11,7 +11,7 @@ from typing import Any, Callable, Optional
 
 from .inventory import WINDOWS_TASK_DISPATCH_BLOCK_REASON
 from scheduler_cpu.capacity import reserved_cpu_slots_for_task
-from scheduler_cpu.lease_capacity import lease_fit
+from scheduler_cpu.lease_capacity import gpu_lease_slots, lease_fit
 
 
 @dataclass(frozen=True)
@@ -292,6 +292,13 @@ def node_thread_pressure_block_reason(task: dict, node_state: Optional[dict],
     used = node_numeric(node_state, "user_threads")
     limit = node_numeric(node_state, "user_thread_limit")
     if used is None or limit is None:
+        # Before the first lease there is no compute-node heartbeat. The
+        # broker checks the actual agent limits before admitting any child.
+        if (is_gpu and node_state.get("slurm_lease_active")
+                and node_info.get("slurm_lease_gpus_enabled")
+                and (node_state.get("slurm_expandable_gpus", 0) > 0
+                     or any(g.get("batch_parent") for g in node_state.get("gpus") or []))):
+            return ""
         return "user thread pressure: probe missing user_threads/user_thread_limit"
     used = int(used)
     limit = int(limit)
@@ -360,13 +367,9 @@ def node_schedulable_cpu_free(task: dict, node_state: dict, node_info: dict) -> 
     if node_state.get("slurm_lease_active") and "slurm_lease_free_by_job" in node_state:
         # Only one allocation can host a process. The physical margin has
         # already been charged at probe time, before the shared QoS cap.
-        if int((task or {}).get("est_vram_mb") or 0) > 0 and "slurm_gpu_lease_free_by_job" in node_state:
-            gpu_fit_state = {
-                **node_state,
-                "slurm_lease_free_by_job": node_state["slurm_gpu_lease_free_by_job"],
-            }
-            return lease_fit(gpu_fit_state), "slurm_lease", raw_free, node_state.get("observed_free_cpu")
-        return lease_fit(node_state), "slurm_lease", raw_free, node_state.get("observed_free_cpu")
+        gpu_task = (int((task or {}).get("est_vram_mb") or 0) > 0
+                    and "slurm_gpu_lease_free_by_job" in node_state)
+        return lease_fit(node_state, gpu_task=gpu_task), "slurm_lease", raw_free, node_state.get("observed_free_cpu")
     observed = (node_state or {}).get("observed_free_cpu")
     observed_int = None
     try:
@@ -486,7 +489,13 @@ def node_resources_ok(task: dict, node_state: dict, node_info: dict,
             return False, local_gpu_block
         if not ((node_state or {}).get("name") == "local" and deps.task_is_gpu_capacity_task(task)):
             needed_cpu = task.get("cpu_cores", deps.default_cpu_cores)
-            if node_state.get("slurm_lease_active"):
+            gpu_lease = (node_state.get("slurm_lease_active")
+                         and int(task.get("est_vram_mb") or 0) > 0
+                         and node_state.get("gpus")
+                         and node_info.get("max_vram_per_task") != 0)
+            if gpu_lease:
+                needed_cpu = gpu_lease_slots(task, default_cpu_cores=deps.default_cpu_cores)
+            elif node_state.get("slurm_lease_active"):
                 needed_cpu = reserved_cpu_slots_for_task(task, default_cpu_cores=deps.default_cpu_cores)
             sched_free_cpu, cpu_source, slot_free_cpu, observed_free_cpu = node_schedulable_cpu_free(
                 task, node_state, node_info
@@ -506,7 +515,7 @@ def node_resources_ok(task: dict, node_state: dict, node_info: dict,
                         0,
                         int((node_state or {}).get("cpu_hard_reserved") or 0),
                     )
-                    if startup_hold:
+                    if startup_hold and cpu_source != "slurm_lease":
                         source_note += f" startup_hold={startup_hold}"
                         startup_remaining_s = max(
                             0,
@@ -516,6 +525,11 @@ def node_resources_ok(task: dict, node_state: dict, node_info: dict,
                         )
                         if startup_remaining_s:
                             source_note += f" hold_release<={startup_remaining_s}s"
+                if gpu_lease:
+                    cards = [f"GPU{g['idx']}={g['lease_slots_free']}"
+                             for g in node_state["gpus"] if "lease_slots_free" in g]
+                    if cards:
+                        source_note += " lease_slots " + " ".join(cards)
                 return False, (
                     f"cpu: need {needed_cpu}, free {sched_free_cpu}/"
                     f"{node_state.get('total_cpu', '?')}"

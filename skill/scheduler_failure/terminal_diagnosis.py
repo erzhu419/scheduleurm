@@ -14,6 +14,34 @@ from .local_oom_detection import LocalOomKillDetectionDeps, detect_oom_kills_loc
 from .log_success_scan import FullLogSuccessScanDeps, scan_full_log_for_success
 
 
+# High-specificity hard-failure patterns scanned across the full log when a
+# process exits with a verified non-zero exit code but the 4KB tail has no
+# error (for example, a batch worker that caught an earlier CUDA OOM, logged it,
+# processed remaining items, and returned rc=1 at the end).
+FULL_LOG_HARD_FAIL_PATTERNS = (
+    "CUDA out of memory",
+    "torch.OutOfMemoryError",
+    "CUDA_ERROR_OUT_OF_MEMORY",
+    "OutOfMemoryError",
+    "out of memory",
+    "MemoryError",
+    "Killed process",
+    "oom-kill",
+    "oom_reaper",
+    "No space left on device",
+    "[Errno 28]",
+    "ENOSPC",
+    "Disk quota exceeded",
+    "SyntaxError:",
+    "NameError:",
+    "AttributeError:",
+    "ModuleNotFoundError",
+    "No module named ",
+    "CUDA driver version is insufficient",
+    "error: unrecognized arguments",
+)
+
+
 @dataclass(frozen=True)
 class TerminalDiagnosisDeps:
     node_configs: dict
@@ -30,6 +58,7 @@ class TerminalDiagnosisDeps:
     terminal_final_model_success: Callable[[dict], str | None]
     terminal_result_artifact_success: Callable[[dict], str | None]
     now: Callable[[], float]
+    scan_windows_log_for_patterns: Callable[[dict, list], list] | None = None
 
 
 def _read_task_log_tail(task: dict, log_path: str, deps: TerminalDiagnosisDeps) -> tuple[str, int]:
@@ -81,18 +110,74 @@ def _recover_redirected_log(
     cmd_str: str,
     log_size: int,
     deps: TerminalDiagnosisDeps,
-) -> tuple[str | None, int, bool]:
+) -> tuple[str | None, int, bool, str | None]:
     cmd_has_own_redirect = (
         bool(re.search(r"(?<!\d)(?:&>|>>|2>&1|>&|>)\s*[^\s|;&)]+", cmd_str))
         or "2>&1" in cmd_str
     )
     if not (cmd_has_own_redirect and log_size == 0):
-        return None, log_size, True
+        return None, log_size, True, None
     real_log_path = _redirect_log_path(cmd_str)
     tail_text = ""
     if real_log_path:
         tail_text, log_size = _read_task_log_tail(task, real_log_path, deps)
-    return tail_text, log_size, log_size > 0
+    return tail_text, log_size, log_size > 0, real_log_path
+
+
+def _scan_full_log_for_hard_failures(
+    task: dict,
+    log_path: str,
+    deps: TerminalDiagnosisDeps,
+) -> list[str]:
+    """Scan the full log for non-retryable hard-failure patterns (OOM, disk full, etc.)."""
+    if not log_path or task.get("auto_adopted"):
+        return []
+    patterns = list(FULL_LOG_HARD_FAIL_PATTERNS)
+    node = task.get("node")
+    try:
+        if node and deps.node_configs.get(node, {}).get("host") is None:
+            log_file = Path(log_path)
+            if not log_file.exists():
+                return []
+            seen: set[str] = set()
+            with open(log_file, "rb") as fh:
+                buf = b""
+                while True:
+                    chunk = fh.read(262144)
+                    if not chunk:
+                        break
+                    buf = buf[-256:] + chunk
+                    text = buf.decode("utf-8", errors="replace")
+                    for pattern in patterns:
+                        if pattern not in seen and pattern in text:
+                            seen.add(pattern)
+                    if len(seen) >= 3:
+                        break
+            return [p for p in patterns if p in seen]
+        if node and deps.node_is_windows(node):
+            if deps.scan_windows_log_for_patterns is None:
+                return []
+            scan_task = task if log_path == task.get("log_path") else {**task, "log_path": log_path}
+            found = deps.scan_windows_log_for_patterns(scan_task, patterns) or []
+            found_set = set(found)
+            return [p for p in patterns if p in found_set]
+        if node:
+            grep_es = " ".join(f"-e {shlex.quote(pattern)}" for pattern in patterns)
+            rc, out, _ = deps.run_on(
+                node,
+                f"grep -F -m 5 {grep_es} {shlex.quote(log_path)} 2>/dev/null || true",
+                timeout=15,
+                check=False,
+            )
+            if rc != 0 or not out:
+                return []
+            matched_text = out.strip()
+            if not matched_text:
+                return []
+            return [p for p in patterns if p in matched_text]
+    except Exception:
+        return []
+    return []
 
 
 def _disk_full_reason(task: dict, log_path: str, deps: TerminalDiagnosisDeps) -> str | None:
@@ -140,13 +225,19 @@ def diagnose_terminal(task: dict, *, deps: TerminalDiagnosisDeps) -> dict:
     terminal_evidence = task.get("_terminal_evidence") or {}
     tail_text, log_size = _read_task_log_tail(task, log_path, deps)
     cmd_str = task.get("cmd") or ""
+    effective_log_path = log_path
     if batch_probe_only:
-        redirect_tail, redirect_size, log_trusted = None, log_size, log_size > 0
+        redirect_tail, redirect_size, log_trusted, redirect_path = None, log_size, log_size > 0, None
     else:
-        redirect_tail, redirect_size, log_trusted = _recover_redirected_log(
+        redirect_tail, redirect_size, log_trusted, redirect_path = _recover_redirected_log(
             task, cmd_str, log_size, deps)
     if redirect_tail is not None:
         tail_text, log_size = redirect_tail, redirect_size
+        if redirect_path:
+            effective_log_path = redirect_path
+
+    raw_exit = task.get("exit_code")
+    nonzero_exit = isinstance(raw_exit, int) and not isinstance(raw_exit, bool) and raw_exit != 0
 
     err_matched = [
         pattern for pattern in deps.crash_patterns
@@ -160,9 +251,31 @@ def diagnose_terminal(task: dict, *, deps: TerminalDiagnosisDeps) -> dict:
         child_rc, child_duration = child_exits[-1]
         lifetime = int(child_duration)
         err_matched.insert(0, f"scheduleurm child exit rc={child_rc}")
+    full_log_err_matched: list[str] = []
     evidence_failure = str(terminal_evidence.get("failure_reason") or "")
     if evidence_failure:
         err_matched.append(evidence_failure)
+    if batch_probe_only and nonzero_exit and not err_matched:
+        return {
+            "is_crash": False,
+            "reason": "nonzero exit without crash marker in batched tail; deep diagnosis required",
+            "tail": tail_text[-600:].strip() if tail_text else "(no log)",
+            "lifetime_s": int(lifetime),
+            "log_size": log_size,
+            "log_path": log_path,
+            "success_marker": None,
+            "needs_deep_terminal_diagnosis": True,
+        }
+    if (
+        not batch_probe_only
+        and nonzero_exit
+        and not err_matched
+        and log_trusted
+        and log_size > 4096
+    ):
+        full_log_err_matched = _scan_full_log_for_hard_failures(task, effective_log_path, deps)
+        if full_log_err_matched:
+            err_matched.extend(full_log_err_matched)
     success_matched = [
         pattern for pattern in deps.success_patterns_for_task(task)
         if pattern in tail_text
@@ -212,7 +325,8 @@ def diagnose_terminal(task: dict, *, deps: TerminalDiagnosisDeps) -> dict:
     is_crash = False
     if err_matched:
         is_crash = True
-        reasons.append("err_pattern: " + ", ".join(err_matched[:3]))
+        prefix = "full_log_err_pattern: " if full_log_err_matched else "err_pattern: "
+        reasons.append(prefix + ", ".join(err_matched[:3]))
     elif success_matched:
         pass
     elif 0 < lifetime < deps.early_death_seconds:
@@ -232,10 +346,15 @@ def diagnose_terminal(task: dict, *, deps: TerminalDiagnosisDeps) -> dict:
     else:
         has_training = any(marker in tail_text for marker in deps.training_markers)
         peak_vram = int(task.get("peak_vram_mb") or 0)
+        has_progress = bool(
+            task.get("last_progress_line")
+            or (task.get("runtime_current_unit") or 0) > 0
+        )
         if (
             log_trusted
             and not has_training
             and peak_vram == 0
+            and not has_progress
             and lifetime > deps.short_live_seconds
             and not is_eval_or_benchmark
         ):
@@ -247,16 +366,22 @@ def diagnose_terminal(task: dict, *, deps: TerminalDiagnosisDeps) -> dict:
         elif (
             log_trusted
             and not has_training
-            and peak_vram > 0
+            and (peak_vram > 0 or has_progress)
             and not is_eval_or_benchmark
         ):
             is_crash = True
-            reasons.append(
-                f"GPU work observed (peak_vram={peak_vram}MB) but no success marker after "
-                f"{lifetime:.0f}s — kill mid-execution (training markers may have been "
-                f"rotated out of tail or use non-standard format); auto-requeue will "
-                f"resume from latest ckpt if --resume-flag is set"
-            )
+            if peak_vram > 0:
+                reasons.append(
+                    f"GPU work observed (peak_vram={peak_vram}MB) but no success marker after "
+                    f"{lifetime:.0f}s — kill mid-execution (training markers may have been "
+                    f"rotated out of tail or use non-standard format); auto-requeue will "
+                    f"resume from latest ckpt if --resume-flag is set"
+                )
+            else:
+                reasons.append(
+                    f"execution progress observed but no success marker after {lifetime:.0f}s — "
+                    f"terminated without standard training/success markers"
+                )
         elif log_trusted and has_training and not is_eval_or_benchmark:
             is_crash = True
             reasons.append(

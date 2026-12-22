@@ -13,6 +13,8 @@ try:
 except ModuleNotFoundError:
     from ..scheduler_data_motion.rsync import run_local_rsync, run_remote_rsync_command
 
+from .disk_guard import check_local_disk_space
+
 
 @dataclass(frozen=True)
 class ResultSyncExecutorDeps:
@@ -28,6 +30,10 @@ class ResultSyncExecutorDeps:
     ssh_target_for_node: Callable[[str], str]
     result_sync_timeout_s: int
     subprocess_run: Callable[..., Any] = subprocess.run
+    exclude_patterns: tuple[str, ...] = ()
+    min_free_gb: float = 0.0
+    host_check_paths: tuple[str, ...] = ()
+    disk_check: Optional[Callable[[Optional[str]], tuple[bool, str]]] = None
 
 
 def _mkdir_local_result_dir(path: str) -> None:
@@ -92,6 +98,27 @@ def _ensure_local_result_dir(path: str) -> tuple[bool, str]:
         return False, f"mkdir local target failed: {str(exc)[:120]}"
 
 
+def _rsync_exclude_args(patterns: tuple[str, ...]) -> list[str]:
+    args: list[str] = []
+    for pattern in patterns or ():
+        text = str(pattern or "").strip()
+        if text:
+            args.extend(["--exclude", text])
+    return args
+
+
+def _check_executor_disk_space(dst: str, deps: ResultSyncExecutorDeps) -> tuple[bool, str]:
+    if deps.disk_check is not None:
+        return deps.disk_check(dst)
+    if float(deps.min_free_gb or 0.0) > 0.0:
+        return check_local_disk_space(
+            dst,
+            min_free_gb=deps.min_free_gb,
+            extra_check_paths=deps.host_check_paths,
+        )
+    return True, ""
+
+
 def _sync_via_relay(
     node: str,
     remote_dir: str,
@@ -104,8 +131,9 @@ def _sync_via_relay(
 
     relay_dir = deps.relay_path_for_node(node, remote_dir)
     target = deps.relay_ssh_target_for_node(node)
+    excludes = _rsync_exclude_args(deps.exclude_patterns)
     pull_to_relay = [
-        "rsync", "-az", "--partial",
+        "rsync", "-az", "--partial", *excludes,
         f"{target}:{remote_dir.rstrip('/')}/",
         relay_dir.rstrip("/") + "/",
     ]
@@ -127,7 +155,7 @@ def _sync_via_relay(
 
     ok, msg = run_local_rsync(
         [
-            "rsync", "-az", "--partial", "-e", deps.ssh_rsync_shell_for_node(relay_node),
+            "rsync", "-az", "--partial", *excludes, "-e", deps.ssh_rsync_shell_for_node(relay_node),
             deps.rsync_path_for_node(relay_node, relay_dir.rstrip("/") + "/"),
             dst,
         ],
@@ -148,8 +176,9 @@ def _sync_direct_rsync(
     deps: ResultSyncExecutorDeps,
 ) -> tuple[bool, str]:
     src = f"{deps.ssh_target_for_node(node)}:{remote_dir.rstrip('/')}/"
+    excludes = _rsync_exclude_args(deps.exclude_patterns)
     ok, msg = run_local_rsync(
-        ["rsync", "-az", "--partial", "-e", deps.ssh_rsync_shell_for_node(node), src, dst],
+        ["rsync", "-az", "--partial", *excludes, "-e", deps.ssh_rsync_shell_for_node(node), src, dst],
         operation="rsync",
         run_subprocess=deps.subprocess_run,
         timeout_s=deps.result_sync_timeout_s,
@@ -227,11 +256,15 @@ def sync_one_result(candidate: dict, *, deps: ResultSyncExecutorDeps) -> tuple[b
     if candidate.get("result_dirs"):
         return _sync_result_dirs(candidate, deps)
 
+    dst = candidate["local_result_dir"].rstrip("/") + "/"
+    ok_disk, disk_msg = _check_executor_disk_space(dst, deps)
+    if not ok_disk:
+        return False, disk_msg
+
     if deps.node_is_windows(node):
         return deps.sync_windows_result(candidate)
 
     remote_dir = deps.remote_path_for_node(node, candidate["result_dir"].rstrip("/"))
-    dst = candidate["local_result_dir"].rstrip("/") + "/"
     ok, msg = _ensure_local_result_dir(dst)
     if not ok:
         return False, msg

@@ -14,12 +14,68 @@ from .memory import PROCESS_MEMORY_SCRIPT
 PROCESS_MARKER = "===SCHEDULEURM_PROCESSES==="
 DEFAULT_PROBE_UNKNOWN_WARN_S = 600
 
+# Read the driver's existing ring buffer in the same probe. No extra SSH,
+# sleep or polling process. A fresh average also screens Slurm GPU offers.
+GPU_UTIL_SCRIPT = r'''
+def recent_gpu_util(samples, now_us):
+    # NVIDIA reports utilization over the interval ending at each timestamp.
+    # Sample intervals can change between idle and busy GPUs.
+    if not samples or not 0 <= now_us - samples[-1][0] <= 2000000:
+        return None
+    start = samples[-1][0] - 10000000
+    if samples[0][0] > start:
+        return None
+    weighted = 0
+    prev = start
+    for stamp, value in samples:
+        if stamp <= start:
+            continue
+        if not 0 < stamp - prev <= 2000000 or not 0 <= value <= 100:
+            return None
+        weighted += (stamp - prev) * value
+        prev = stamp
+    return weighted / 10000000.0
+
+def gpu_util_history(indices):
+    if not indices:
+        return {}
+    import ctypes as c
+    nvml = c.CDLL("libnvidia-ml.so.1")
+    # nvmlSample_t contains a timestamp and a union with an unsigned int
+    # for NVML_GPU_UTILIZATION_SAMPLES and a 64-bit maximum member.
+    class Sample(c.Structure):
+        _fields_ = [("stamp", c.c_ulonglong), ("value", c.c_uint), ("padding", c.c_uint)]
+    result = {}
+    if nvml.nvmlInit_v2() != 0:
+        return result
+    try:
+        for uuid, idx in indices.items():
+            handle = c.c_void_p()
+            if nvml.nvmlDeviceGetHandleByUUID(uuid.encode("ascii"), c.byref(handle)):
+                continue
+            kind = c.c_uint()
+            size = c.c_uint()
+            args = (handle, 1, c.c_ulonglong(0), c.byref(kind), c.byref(size))
+            if nvml.nvmlDeviceGetSamples(*(args + (None,))) or not 0 < size.value <= 4096:
+                continue
+            buf = (Sample * size.value)()
+            if nvml.nvmlDeviceGetSamples(*(args + (buf,))) or kind.value != 1:
+                continue
+            samples = [(row.stamp, row.value) for row in buf[:size.value]]
+            avg = recent_gpu_util(samples, time.time() * 1000000)
+            if avg is not None:
+                result[str(idx)] = avg
+    finally:
+        nvml.nvmlShutdown()
+    return result
+'''
+
 # The HPC system interpreter is Python 2.7; GPU hosts also provide Python 3.
 PROCESS_SCRIPT = r'''
 # scheduleurm-process-snapshot
 from __future__ import print_function
 import json, os, pwd, subprocess, sys, time
-''' + PROCESS_MEMORY_SCRIPT + r'''
+''' + PROCESS_MEMORY_SCRIPT + GPU_UTIL_SCRIPT + r'''
 sampled_at = time.time()
 table = subprocess.check_output([
     "ps", "-eo", "user:64,pid,ppid,pgid,etimes,pcpu,rss,comm,args", "--no-headers"
@@ -34,6 +90,7 @@ for line in table.splitlines():
         owner=owner, elapsed_s=int(elapsed), pcpu=float(pcpu),
         rss_mb=int(rss)//1024, comm=comm, cmdline=fields[8][:2048] if len(fields)>8 else "")
 gpu_pids = {}
+indices = {}
 nvidia_smi = sys.argv[1]
 try:
     gpu_text = subprocess.check_output([
@@ -93,7 +150,14 @@ for pid, row in rows.items():
     if pss is not None:
         row["pss_kb"] = pss
     processes.append(row)
-print(json.dumps(dict(sampled_at=sampled_at, processes=processes)))
+snapshot = dict(sampled_at=sampled_at, processes=processes)
+try:
+    averages = gpu_util_history(indices)
+    if averages:
+        snapshot["gpu_util_10s"] = averages
+except Exception:
+    pass  # Devices without NVML history still expose the nvidia-smi snapshot.
+print(json.dumps(snapshot))
 '''
 
 

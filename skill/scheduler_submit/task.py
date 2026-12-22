@@ -12,6 +12,11 @@ if str(_THIS_DIR) not in sys.path:
     sys.path.insert(0, str(_THIS_DIR))
 
 try:
+    from scheduler_slurm_lease.profiles import apply_gpu_profile
+except ModuleNotFoundError:
+    from ..scheduler_slurm_lease.profiles import apply_gpu_profile
+
+try:
     from .task_common import (
         SubmitTaskDeps,
         SubmitTaskRefusal,
@@ -320,11 +325,12 @@ def build_submit_task_for_state(
         cpu_auto_plan=cpu_auto_plan,
         deps=deps,
     )
+    apply_gpu_profile(task)
     deps.seed_pending_eta_from_history({"tasks": [task]})
     return SubmitTaskResult(
         task=task,
         hist=hist,
-        est_vram=est_vram,
+        est_vram=task["est_vram_mb"],
         ram_mb=ram_mb,
         cpu_cores=cpu_cores,
         source_label=_submit_source_label(args, hist, parallel["items"]),

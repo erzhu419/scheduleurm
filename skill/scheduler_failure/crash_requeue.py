@@ -16,7 +16,10 @@ HARD_FAIL_CATEGORIES = {
     "DISK_FULL",
     "PROTOCOL_INTEGRITY",
     "DETERMINISTIC_APP_BUG",
+    "APP_NONZERO_EXIT",
 }
+
+LONG_RUN_APP_NONZERO_EXIT_MIN_LIFETIME_S = 600
 
 
 PROTOCOL_INTEGRITY_PATTERNS = (
@@ -74,6 +77,8 @@ RETRY_CLEAR_KEYS = (
     "exit_status_token",
     "lease_id",
     "lease_slurm_job_id",
+    "lease_slurm_step_id",
+    "lease_reserved_slots",
     "lease_task_key",
     "lease_client_id",
     "remote_pid_start_ticks",
@@ -142,6 +147,47 @@ def protocol_integrity_failure(diag: dict) -> bool:
     return any(pattern in haystack for pattern in PROTOCOL_INTEGRITY_PATTERNS)
 
 
+def _is_long_running_app_nonzero_exit(parent: dict, diag: dict, category: str) -> bool:
+    """Return True when a long-running task exited with a clean app rc (1..125) and UNKNOWN category.
+
+    Signal kills (>=128 or <0), missing/unverified exit codes (node reboot, Slurm preemption),
+    short startup failures (<600s), and explicit infrastructure/probe failures remain retryable.
+    """
+    if category != "UNKNOWN":
+        return False
+    if parent.get("auto_requeue_on_nonzero_exit"):
+        return False
+    exit_code = parent.get("exit_code")
+    if not isinstance(exit_code, int) or isinstance(exit_code, bool):
+        return False
+    if not (1 <= exit_code <= 125):
+        return False
+    reason = str((diag or {}).get("reason") or "").lower()
+    if any(
+        token in reason
+        for token in (
+            "without a verified worker exit",
+            "node down",
+            "node_down",
+            "probe returned unknown",
+            "preempt",
+        )
+    ):
+        return False
+    lifetime = (diag or {}).get("lifetime_s")
+    if lifetime is None:
+        started = parent.get("started_at")
+        finished = parent.get("finished_at")
+        if started and finished:
+            lifetime = max(0.0, float(finished) - float(started))
+        else:
+            lifetime = 0
+    try:
+        return float(lifetime) >= LONG_RUN_APP_NONZERO_EXIT_MIN_LIFETIME_S
+    except (TypeError, ValueError):
+        return False
+
+
 def requeue_after_crash(parent: dict, state: dict, *, deps: CrashRequeueDeps):
     """Clone a crashed scheduler-owned task back into the queue.
 
@@ -187,9 +233,18 @@ def requeue_after_crash(parent: dict, state: dict, *, deps: CrashRequeueDeps):
         parent["last_status_sync_reason"] = reason
         return None
 
+    retry_source = parent
+    if parent.get("gpu_phase_group"):
+        try:
+            from scheduler_slurm_lease.profiles import retry_gpu_profile
+        except ModuleNotFoundError:
+            from ..scheduler_slurm_lease.profiles import retry_gpu_profile
+        retry_source = retry_gpu_profile(parent)
     parent_key = deps.task_run_identity(parent)
     if parent_key:
-        if deps.has_user_cancelled_retry_descendant(parent, state, parent_key):
+        retry_key = (deps.task_run_identity(retry_source) if retry_source is not parent else None) or parent_key
+        if (deps.has_user_cancelled_retry_descendant(parent, state, parent_key)
+                or (retry_key != parent_key and deps.has_user_cancelled_retry_descendant(parent, state, retry_key))):
             parent["last_block_reason"] = (
                 "not auto-requeued: a retry descendant for this exact run "
                 "identity was cancelled by the user"
@@ -200,7 +255,7 @@ def requeue_after_crash(parent: dict, state: dict, *, deps: CrashRequeueDeps):
                 continue
             if existing.get("status") not in ("queued", "running", "launching"):
                 continue
-            if deps.task_run_identity(existing) != parent_key:
+            if deps.task_run_identity(existing) not in (parent_key, retry_key):
                 continue
             return existing["id"]
 
@@ -210,8 +265,13 @@ def requeue_after_crash(parent: dict, state: dict, *, deps: CrashRequeueDeps):
         if protocol_integrity_failure(diag)
         else deps.classify_failure(diag)
     )
-    parent["failure_category"] = category
     resolved_environment_retry = bool(parent.get("resolved_environment_retry"))
+    if (
+        not resolved_environment_retry
+        and _is_long_running_app_nonzero_exit(parent, diag, category)
+    ):
+        category = "APP_NONZERO_EXIT"
+    parent["failure_category"] = category
     if category in HARD_FAIL_CATEGORIES and not resolved_environment_retry:
         deps.write_escalation(parent, category, diag)
         return None
@@ -230,7 +290,7 @@ def requeue_after_crash(parent: dict, state: dict, *, deps: CrashRequeueDeps):
         return None
 
     new_id = deps.allocate_task_id(state)
-    new_task = {**parent}
+    new_task = {**retry_source, "failure_category": category}
     new_task.update(
         {
             "id": new_id,

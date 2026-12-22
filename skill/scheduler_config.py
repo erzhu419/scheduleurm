@@ -269,6 +269,36 @@ def build_scheduler_config_exports(*, environ=None, home=None) -> dict:
             1,
             _env_int(env, "SCHEDULEURM_RESULT_SYNC_DEPENDENCY_MAX_PER_CYCLE", "8"),
         ),
+        "RESULT_SYNC_MIN_FREE_GB": max(
+            0.0, _env_float(env, "SCHEDULEURM_RESULT_SYNC_MIN_FREE_GB", "20.0")
+        ),
+        "RESULT_SYNC_HOST_CHECK_PATHS": tuple(
+            part.strip()
+            for part in str(env.get("SCHEDULEURM_RESULT_SYNC_HOST_CHECK_PATHS", "")).split(",")
+            if part.strip()
+        ),
+        "RESULT_SYNC_EXCLUDE_PATTERNS": (
+            tuple(
+                part.strip()
+                for part in str(env["SCHEDULEURM_RESULT_SYNC_EXCLUDE_PATTERNS"]).split(",")
+                if part.strip()
+            )
+            if (
+                "SCHEDULEURM_RESULT_SYNC_EXCLUDE_PATTERNS" in env
+                and str(env["SCHEDULEURM_RESULT_SYNC_EXCLUDE_PATTERNS"]).strip().lower()
+                not in ("", "none", "off", "0", "false")
+            )
+            else (
+                ()
+                if "SCHEDULEURM_RESULT_SYNC_EXCLUDE_PATTERNS" in env
+                else (
+                    "replay_buffer*.npz",
+                    "*.replay_buffer.npz*",
+                    "*replay_buffer*.pkl",
+                    "*replay_buffer*.pt",
+                )
+            )
+        ),
         "EVICT_RELAUNCH_COOLDOWN_S": _env_int(env, "SCHED_EVICT_RELAUNCH_COOLDOWN_S", str(30 * 60)),
         "LOCAL_CPU_EVICT_NODE_COOLDOWN_S": _env_int(env, "SCHED_LOCAL_CPU_EVICT_NODE_COOLDOWN_S", str(30 * 60)),
         "LOCAL_GPU_HOST_CPU_BLOCK_PCT": _env_int(env, "SCHED_LOCAL_GPU_HOST_CPU_BLOCK_PCT", "85"),

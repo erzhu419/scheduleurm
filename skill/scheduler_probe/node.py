@@ -119,6 +119,10 @@ def _parse_gpus(primary: str, samples: str) -> list[dict]:
             util_samples = [gpu["util_pct"]] + extra.get(gpu["idx"], [])
             if len(util_samples) > 1:
                 gpu["util_pct"] = sum(util_samples) // len(util_samples)
+                # Keep the established placement input above. A brief nonzero
+                # pulse should remain visible even without NVML history.
+                if not gpu["util_pct"] and any(util_samples):
+                    gpu["util_short_pct"] = sum(util_samples) / len(util_samples)
     return gpus
 
 

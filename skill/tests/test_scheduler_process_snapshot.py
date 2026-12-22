@@ -3,12 +3,27 @@ import json
 from types import SimpleNamespace
 
 from skill.scheduler_probe.processes import (
+    GPU_UTIL_SCRIPT,
     PROCESS_MARKER,
     PROCESS_SCRIPT,
     external_display_tasks,
     parse_process_snapshot,
     process_probe_command,
 )
+
+
+def test_recent_gpu_util_uses_intervals_and_rejects_stale_or_incomplete_history():
+    ns = {}
+    exec(GPU_UTIL_SCRIPT, ns)
+    average = ns["recent_gpu_util"]
+    # 9 seconds of 1 Hz idle samples followed by 1 second at 5 Hz, 100% busy.
+    stamps = [(i * 1000000, 0) for i in range(10)]
+    stamps += [(9000000 + 200000 * i, 100) for i in range(1, 6)]
+    assert average(stamps, 10100000) == 10
+    assert average(stamps, 13000000) is None
+    assert average(stamps[1:], 10000000) is None
+    assert average(stamps[:1] + stamps[4:], 10000000) is None
+    assert average(stamps[:-1] + [(10000000, 101)], 10000000) is None
 
 
 def _proc(pid=101, *, owner="aiyw05", pgid=100, **values):
@@ -20,6 +35,7 @@ def _proc(pid=101, *, owner="aiyw05", pgid=100, **values):
 
 
 def test_remote_snapshot_includes_other_users_non_python_and_idle_gpu(monkeypatch, capsys):
+    import ctypes
     import os
     import pwd
     import subprocess
@@ -44,12 +60,17 @@ def test_remote_snapshot_includes_other_users_non_python_and_idle_gpu(monkeypatc
         return b"GPU-a, 103, 4096\nGPU-b, 103, 2048\n"
 
     monkeypatch.setattr(subprocess, "check_output", check_output)
+    # A missing driver ring buffer must not lose process or GPU memory rows.
+    def missing_nvml(*args):
+        raise OSError("NVML unavailable")
+    monkeypatch.setattr(ctypes, "CDLL", missing_nvml)
     monkeypatch.setattr(sys, "argv", ["probe", "/configured/driver/bin/nvidia-smi"])
     monkeypatch.setattr(pwd, "getpwnam", lambda user: SimpleNamespace(pw_uid=0 if user == "root" else 1001))
     monkeypatch.setattr(os, "readlink", lambda path: (_ for _ in ()).throw(OSError("permission denied")))
     exec(PROCESS_SCRIPT, {})
     snapshot = json.loads(capsys.readouterr().out)
 
+    assert "gpu_util_10s" not in snapshot
     assert [proc["pid"] for proc in snapshot["processes"]] == [101, 102, 103]
     assert snapshot["processes"][0]["cwd"] == ""
     assert snapshot["processes"][2]["gpus"] == [{"idx": 2, "used_mb": 4096}, {"idx": 3, "used_mb": 2048}]

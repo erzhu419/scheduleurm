@@ -65,6 +65,26 @@ def test_four_gpu_host_keeps_continuations_separate_from_slurm():
     assert narrow.count("* monitor only") == 1
 
 
+def test_display_uses_recent_physical_telemetry_with_short_fallback_and_unknown_capacity():
+    cards = [dict(idx=i, used_mb=0, free_mb=100, total_mb=100, util_pct=0) for i in range(4)]
+    cards[0]["slurm_lease_expandable"] = True
+    cards[2]["gpu_telemetry_unavailable"] = True
+    cards[3]["util_short_pct"] = 1 / 3
+    node = dict(name="node007", alive=True, gpus=cards, slurm_lease_active=True,
+                monitor_gpus=[dict(idx=0, used_mb=50, free_mb=50, total_mb=100, util_pct=0)],
+                process_snapshot={"gpu_util_10s": {"0": 9.91, "1": 0.0}})
+    for width in (78, 87, 140):
+        header, first, second = tui._node_overview([node], width).plain.splitlines()
+        assert "10%" in first and " 0%" in first
+        assert "--" in second and "<1%" in second
+        assert all(cell_len(row) <= width for row in (header, first, second))
+    details = tui._node_summary_line([node]).splitlines()
+    assert "10s avg" in details[0] and " 0%" in details[1] and "10%" in details[1]
+    assert "--" in details[3] and "<1%" in details[4]
+    assert cards[0]["util_pct"] == 0 and "util_10s" not in cards[0]
+    assert tui._gpu_slot(cards[0]).endswith("--")
+
+
 def test_overview_limits_long_errors_and_keeps_warnings_visible():
     nodes = [
         dict(name="测试主机", alive=False, error="long [error]\n" + "错误" * 90),
@@ -119,3 +139,40 @@ def test_resizing_and_node_details_preserve_task_space_and_selection(monkeypatch
             assert app.state_filter == "queued" and app._selected_task_id() == "t05"
 
     asyncio.run(run())
+
+
+def test_node007_shows_all_four_live_gpus_while_windows_cpu_nodes_omit_gpus():
+    all4 = [
+        dict(idx=i, used_mb=1024 * (i + 1), total_mb=11264, free_mb=11264 - 1024 * (i + 1), util_pct=20 * i)
+        for i in range(4)
+    ]
+    node007 = dict(
+        name="node007", alive=True, free_cpu=16, total_cpu=32, free_ram_mb=87367,
+        loadavg=12.3, slurm_lease_active=True, slurm_idle_cpus=32, slurm_total_cpus=64,
+        slurm_idle_gpus=2, slurm_total_gpus=4,
+        gpus=[dict(idx=2, used_mb=0, total_mb=11264, free_mb=11264, util_pct=0),
+              dict(idx=3, used_mb=0, total_mb=11264, free_mb=11264, util_pct=0)],
+        monitor_gpus=all4,
+    )
+    cpu1 = dict(name="windows_a", alive=True, os="windows", free_cpu=128, total_cpu=128,
+                windows_host_cpu_pct=15, free_ram_mb=486400, gpus=[])
+    cpu2 = dict(name="windows_b", alive=True, os="windows", free_cpu=128, total_cpu=128,
+                windows_host_cpu_pct=0, free_ram_mb=486400, gpus=[])
+
+    overview = tui._node_overview([node007, cpu1, cpu2], 100).plain
+    lines = overview.splitlines()
+    assert "0*" in lines[1] and "1*" in lines[1]
+    assert "20%" in lines[1]
+    assert "└─ GPU 2, 3" in lines[2] and " 2 " in lines[2] and " 3 " in lines[2]
+    assert "2*" not in lines[2] and "3*" not in lines[2]
+    assert "40%" in lines[2] and "60%" in lines[2]
+    assert "T1000" not in overview and "│" not in lines[3] and "│" not in lines[4]
+
+
+def test_slurm_array_occupancy_is_distinct_from_disabled_dispatch():
+    node = next(n for n in _nodes() if n["name"] == "node007")
+    node.update(slurm_idle_gpus=0, slurm_alloc_gpus=4, slurm_gpu_lease_count=0)
+    rows = tui._node_overview([node], 87).plain.splitlines()
+    assert len(rows) == 3 and "* 4/4 outside lease" in rows[2]
+    assert "4/4 outside lease" in tui._node_summary_line([node])
+    assert "monitor only" not in tui._node_summary_line([node])

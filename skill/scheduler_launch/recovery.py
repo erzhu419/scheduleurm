@@ -59,17 +59,26 @@ def _revert_stale_launch(task: dict, *, age: float, deps: StaleLaunchRecoveryDep
         "process or exit sentinel; reverted to queued"
     )
     deps.clear_live_eta_fields(task, clear_runtime_projection=True)
+    _clear_launch_attempt(task)
+
+
+def _clear_launch_attempt(task: dict) -> None:
+    """Never carry one worker's identity or verified exit into a new attempt."""
     for key in (
         "launching_started_at",
         "launch_token",
         "exit_status_path",
         "exit_status_token",
+        "exit_code",
+        "backend_finished_at",
         "remote_pid_start_ticks",
         "remote_pids",
         "alive_pids",
         "process_group",
         "lease_id",
         "lease_slurm_job_id",
+        "lease_slurm_step_id",
+        "lease_reserved_slots",
         "lease_task_key",
         "lease_client_id",
     ):
@@ -280,7 +289,6 @@ def recover_stale_launching_tasks(
             f"WAL recovery: was 'launching' for {max(0, age):.0f}s, reverted to queued"
         )
         deps.clear_live_eta_fields(task, clear_runtime_projection=True)
-        task.pop("launching_started_at", None)
-        task.pop("launch_token", None)
+        _clear_launch_attempt(task)
         reverted += 1
     return reverted

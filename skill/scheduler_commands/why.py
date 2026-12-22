@@ -3,6 +3,10 @@ from __future__ import annotations
 import sys
 from dataclasses import dataclass
 from typing import Any, Callable
+from scheduler_cpu.lease_capacity import (
+    gpu_admission_budget, gpu_lease_block_reason, gpu_lease_slots, gpu_task_count,
+    unavailable_lease_reason,
+)
 from scheduler_dispatch.core import DispatchAccountingDeps, prepare_dispatch_node_accounting
 from scheduler_node.reservations import blocked_reserved_nodes
 
@@ -65,6 +69,9 @@ def explain_node_fit(task: dict, node_state: dict, *, deps: WhyCommandDeps) -> s
     soft_note = "  (soft-blocked: prior launch_failed; may retry as last resort)" if soft_blocked else ""
 
     node_info = deps.node_configs[name]
+    lease_reason = unavailable_lease_reason(task, node_state, node_info)
+    if lease_reason and deps.node_cpu_fallback_block_reason(task, name, node_info):
+        return f"BLOCKED: {lease_reason}{soft_note}"
     ok, why = deps.node_resources_ok(task, node_state, node_info)
     if not ok:
         return f"node-reject: {why}{soft_note}"
@@ -94,7 +101,11 @@ def explain_node_fit(task: dict, node_state: dict, *, deps: WhyCommandDeps) -> s
     for gpu in node_state.get("gpus") or []:
         if required_gpu is not None and gpu["idx"] != required_gpu:
             continue
-        task_count = int(gpu.get("running_task_count") or 0)
+        lease_reason = gpu_lease_block_reason(task, gpu, node_state)
+        if lease_reason:
+            reject_gpus.append(f"GPU{gpu['idx']}({lease_reason})")
+            continue
+        task_count = gpu_task_count(gpu)
         if (
             gpu_task_cap is not None and gpu_task_cap > 0 and task_count >= gpu_task_cap
             and not deps.hard_rule_bypassed(
@@ -104,7 +115,10 @@ def explain_node_fit(task: dict, node_state: dict, *, deps: WhyCommandDeps) -> s
             reject_gpus.append(f"GPU{gpu['idx']}(tasks={task_count}/{gpu_task_cap})")
             continue
         if deps.gpu_fits(task, gpu, node_info_with_state):
-            fit_gpus.append(f"GPU{gpu['idx']}(free={gpu['free_mb']}MB)")
+            _, free = gpu_admission_budget(task, gpu)
+            step = (f", lease_cpu={gpu_lease_slots(task)}"
+                    if node_state.get("slurm_lease_active") and task.get("gpu_step_cpu_cores") else "")
+            fit_gpus.append(f"GPU{gpu['idx']}(free={free}MB{step})")
             continue
 
         reasons = []
@@ -137,7 +151,7 @@ def explain_node_fit(task: dict, node_state: dict, *, deps: WhyCommandDeps) -> s
         util_limit = deps.node_gpu_util_limit(node_info)
         if (
             util_limit is not None
-            and gpu["used_mb"] > 100
+            and (gpu["used_mb"] > 100 or gpu.get("lease_task_count"))
             and gpu.get("util_pct", 0) >= util_limit
             and not deps.hard_rule_bypassed(
                 "gpu_util_saturation",
@@ -148,8 +162,11 @@ def explain_node_fit(task: dict, node_state: dict, *, deps: WhyCommandDeps) -> s
             )
         ):
             reasons.append(f"util={gpu.get('util_pct')}% ≥ {util_limit}% (compute saturation)")
-        if (
-            gpu["free_mb"] < est + deps.vram_margin_mb
+        cost, free = gpu_admission_budget(task, gpu)
+        if cost < 0:
+            reasons.append("incompatible GPU stage locks or pair full")
+        elif (
+            free < cost + deps.vram_margin_mb
             and not deps.hard_rule_bypassed(
                 "vram_margin",
                 task,
@@ -159,7 +176,7 @@ def explain_node_fit(task: dict, node_state: dict, *, deps: WhyCommandDeps) -> s
             )
         ):
             reasons.append(
-                f"free={gpu['free_mb']}MB < est+margin ({est}+{deps.vram_margin_mb})"
+                f"free={free}MB < est+margin ({cost}+{deps.vram_margin_mb})"
             )
         reject_gpus.append(f"GPU{gpu['idx']}({'; '.join(reasons) or 'unknown'})")
 

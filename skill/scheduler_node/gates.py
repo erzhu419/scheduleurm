@@ -525,6 +525,10 @@ def node_resources_ok(task: dict, node_state: dict, node_info: dict,
                         )
                         if startup_remaining_s:
                             source_note += f" hold_release<={startup_remaining_s}s"
+                if cpu_source == "slurm_lease" and node_state.get("slurm_load_capped_cpu"):
+                    source_note += f" load={float(node_state.get('loadavg') or 0.0):.1f}"
+                    if node_state.get("slurm_alloc_cpus") is not None:
+                        source_note += f" slurm_alloc={int(node_state['slurm_alloc_cpus'])}"
                 if gpu_lease:
                     cards = [f"GPU{g['idx']}={g['lease_slots_free']}"
                              for g in node_state["gpus"] if "lease_slots_free" in g]

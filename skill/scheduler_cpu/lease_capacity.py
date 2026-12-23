@@ -16,7 +16,8 @@ def gpu_lease_slots(task: dict, default_cpu_cores: int = 1) -> int:
 def _expansion_slots(node: dict, gpu_task: bool) -> int:
     if gpu_task and not node.get("slurm_expandable_gpus"):
         return 0
-    return min(int(node.get("slurm_lease_expandable_slots") or 0),
+    free = max(0, int(node.get("free_cpu") or 0))
+    return min(free, int(node.get("slurm_lease_expandable_slots") or 0),
                node["slurm_lease_max_cpus"] // node["slurm_cpus_per_slot"])
 
 
@@ -53,7 +54,7 @@ def gpu_lease_block_reason(task: dict, gpu: dict, node: dict) -> str:
         # co-locate until the agent confirms the GPU and its memory counters.
         slots = 0 if gpu.get("slurm_lease_pending") else _expansion_slots(node, True)
     else:
-        slots = int(gpu.get("lease_slots_free") or 0)
+        slots = min(max(0, int(node.get("free_cpu") or 0)), int(gpu.get("lease_slots_free") or 0))
     need = gpu_lease_slots(task)
     return f"lease slots {slots}<{need}" if slots < need else ""
 
@@ -144,7 +145,8 @@ def batch_lease_caps(caps: list, states: dict) -> list:
             contenders = sum(1 for other in ordered[i:]
                              if other["slurm_lease_pool"] == node["slurm_lease_pool"]
                              and other["slurm_qos"] == node["slurm_qos"]
-                             and other["slurm_lease_expandable_slots"] > 0)
+                             and other["slurm_lease_expandable_slots"] > 0
+                             and lease_fit(other) > 0)
             share = ceil(remaining / max(1, contenders)) // node["slurm_cpus_per_slot"]
             slots = min(slots, max(share, max(node["slurm_lease_free_by_job"], default=0)))
         if slots:

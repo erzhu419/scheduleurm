@@ -19,6 +19,7 @@ import argparse
 import fcntl
 import glob
 import json
+import math
 import os
 import re
 import secrets
@@ -74,6 +75,61 @@ def _nfs_refresh_dir(dirpath):
         return set(os.listdir(dirpath))
     except OSError:
         return set()
+
+
+def _finite_nonneg_float(value, default=0.0):
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(parsed) or parsed < 0.0:
+        return default
+    return parsed
+
+
+def _freshest_host_loadavg(node_leases, fallback):
+    loadavg = _finite_nonneg_float(fallback, 0.0)
+    freshest_ts = 0.0
+    for lease in node_leases or []:
+        hb = lease.get("heartbeat") or {}
+        ts = _finite_nonneg_float(hb.get("ts"), 0.0)
+        host = hb.get("host")
+        if ts > freshest_ts and isinstance(host, dict) and host.get("loadavg") is not None:
+            freshest_ts = ts
+            loadavg = _finite_nonneg_float(host.get("loadavg"), loadavg)
+    return loadavg
+
+
+def _load_pending_cpus(node_leases, now, cpus_per_slot):
+    """Estimate CPU slots from recently launched/starting leases not yet in 1-min loadavg."""
+    pending = 0.0
+    unit = max(1, int(cpus_per_slot or 1))
+    for lease in node_leases or []:
+        if not (lease.get("healthy") or lease.get("starting")):
+            continue
+        if lease.get("starting") or lease.get("slurm_state") != "RUNNING":
+            pending += max(0, int(lease.get("slots_used") or 0)) * unit
+            continue
+        hb_tasks = (lease.get("heartbeat") or {}).get("tasks") or {}
+        reservations = lease.get("reservations") or {}
+        for key, raw_slots in (lease.get("active_keys") or {}).items():
+            key_s = str(key)
+            hb_row = hb_tasks.get(key_s) if isinstance(hb_tasks, dict) else None
+            res = reservations.get(key_s) if isinstance(reservations, dict) else None
+            if (isinstance(hb_row, dict) and hb_row.get("external")) or key_s.endswith(".batch"):
+                continue
+            if isinstance(res, dict) and str(res.get("task_id") or "").endswith(".batch"):
+                continue
+            slots = max(1, int(raw_slots or 1)) * unit
+            if not isinstance(hb_row, dict):
+                pending += slots
+                continue
+            reserved_at = _finite_nonneg_float((res or {}).get("reserved_at"), 0.0)
+            if reserved_at > 0.0:
+                age = now - reserved_at
+                if 0.0 <= age < 180.0:
+                    pending += slots * math.exp(-age / 60.0)
+    return pending
 
 
 def _slurm_bin(slurm_bin_dir, name):
@@ -402,6 +458,7 @@ def _scan_leases(lease_root, user_jobs, now, prune_dead=False):
             "heartbeat_age_s": round(hb_age, 2) if hb_age is not None else None,
             "heartbeat": hb,
             "active_keys": active_keys,
+            "reservations": reservations,
             "created_at": float(meta.get("created_at") or 0.0),
         }
         if prune_dead and job_info is None:
@@ -716,7 +773,7 @@ def cmd_probe(args):
 
         free_ram = snode["free_ram_mb"]
         total_ram = snode["total_ram_mb"]
-        loadavg = snode["loadavg"]
+        loadavg = _finite_nonneg_float(snode.get("loadavg"), 0.0)
         cores = snode["slurm_total_cpus"]
         user_threads = None
         user_thread_limit = None
@@ -725,11 +782,16 @@ def cmd_probe(args):
                 free_ram = int(freshest_host["free_ram_mb"])
             if int(freshest_host.get("total_ram_mb") or 0) > 0:
                 total_ram = int(freshest_host["total_ram_mb"])
-            loadavg = float(freshest_host.get("loadavg") or loadavg)
+            if freshest_host.get("loadavg") is not None:
+                loadavg = _finite_nonneg_float(freshest_host.get("loadavg"), loadavg)
             if int(freshest_host.get("cores") or 0) > 0:
                 cores = int(freshest_host["cores"])
             user_threads = freshest_host.get("user_threads")
             user_thread_limit = freshest_host.get("user_thread_limit")
+        node_active_leases = [
+            l for l in leases if l["node"] == name and (l["healthy"] or l["starting"])
+        ]
+        load_pending_cpus = round(_load_pending_cpus(node_active_leases, now, cpus_per_slot), 2)
 
         out_nodes[name] = {
             "name": name,
@@ -758,6 +820,7 @@ def cmd_probe(args):
             "free_ram_mb": free_ram,
             "total_ram_mb": total_ram,
             "loadavg": loadavg,
+            "load_pending_cpus": load_pending_cpus,
             "cores": cores,
             "user_threads": user_threads,
             "user_thread_limit": user_thread_limit,
@@ -916,18 +979,25 @@ def cmd_launch(args):
                     print(json.dumps({"ok": False, "error": "slurm node %s unavailable" % node}))
                     return
                 committed = snode["slurm_alloc_cpus"]
+                node_active_leases = []
                 for l in leases:
                     if l["node"] != node or not (l["healthy"] or l["starting"]):
                         continue
+                    node_active_leases.append(l)
                     if l["slurm_state"] == "RUNNING":
                         committed -= l["slots_free"] * cpus_per_slot
                     else:
                         committed += l["slots_used"] * cpus_per_slot
-                remaining = max(0, int(req["physical_worker_limit"]) - max(0, committed))
+                committed = max(0, committed)
+                host_loadavg = _freshest_host_loadavg(node_active_leases, snode.get("loadavg"))
+                pending_load = _load_pending_cpus(node_active_leases, now, cpus_per_slot)
+                observed_used = int(round(host_loadavg + pending_load))
+                effective_used = max(committed, observed_used)
+                remaining = max(0, int(req["physical_worker_limit"]) - effective_used)
                 if task_slots > remaining:
                     print(json.dumps({"ok": False, "error":
-                        "slurm_lease_capacity: need %d workers on %s (physical_free=%d)" %
-                        (task_slots, node, remaining)}))
+                        "slurm_lease_capacity: need %d workers on %s (physical_free=%d, alloc=%d, load=%.1f)" %
+                        (task_slots, node, remaining, committed, host_loadavg)}))
                     return
 
             if chosen is None and need_gpus == 0:

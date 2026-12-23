@@ -171,3 +171,173 @@ def test_broker_declines_stale_or_unverified_card_without_switching_jobs(tmp_pat
         broker["cmd_launch"](SimpleNamespace(lease_root=str(tmp_path), slurm_bin_dir=""))
         result = json.loads(capsys.readouterr().out)
         assert result["ok"] is False and result["error"].startswith("slurm_lease_capacity:")
+
+
+def test_shadow_host_load_caps_slurm_lease_free_cpu_placement_and_batch_plan(sch, tmp_path, monkeypatch):
+    configs = {
+        "node001": dict(slurm_lease=True, cpu_cores=96, physical_cores=96, reserved_cpu_cores=1,
+                        slurm_lease_max_lease_cpus=96, slurm_lease_root=str(tmp_path), slurm_lease_qos="normal"),
+        "node004": dict(slurm_lease=True, cpu_cores=96, physical_cores=96, reserved_cpu_cores=1,
+                        slurm_lease_max_lease_cpus=96, slurm_lease_root=str(tmp_path), slurm_lease_qos="normal"),
+        "node007": dict(slurm_lease=True, cpu_cores=32, physical_cores=32, reserved_cpu_cores=0,
+                        slurm_lease_max_lease_cpus=32, slurm_lease_root=str(tmp_path), slurm_lease_qos="normal",
+                        slurm_lease_gpus_enabled=True, slurm_lease_gpu_vram_mb=11264),
+    }
+    rows = {
+        "node001": dict(alive=True, free_slots=144, expandable_slots=144,
+                        slurm_total_cpus=192, slurm_alloc_cpus=48, slurm_idle_cpus=144,
+                        free_ram_mb=120000, total_ram_mb=192000, loadavg=78.14),
+        "node004": dict(alive=True, free_slots=192, expandable_slots=192,
+                        slurm_total_cpus=192, slurm_alloc_cpus=0, slurm_idle_cpus=192,
+                        free_ram_mb=120000, total_ram_mb=192000, loadavg=29.30),
+        "node007": dict(alive=True, free_slots=48, expandable_slots=48,
+                        slurm_total_cpus=64, slurm_alloc_cpus=16, slurm_idle_cpus=48,
+                        slurm_total_gpus=4, slurm_alloc_gpus=2, slurm_idle_gpus=2, expandable_gpus=2,
+                        free_ram_mb=120000, total_ram_mb=192000, loadavg=32.74),
+    }
+
+    def run_on(node, cmd, **kw):
+        if ".scripts_version" in cmd:
+            return 0, "", ""
+        return 0, json.dumps(dict(ok=True, nodes=rows, qos="normal", qos_remaining_cpus=None,
+                                  user_slurm_jobs=2, max_slurm_jobs=0)), ""
+
+    states = probe_slurm_lease_nodes_batch(
+        list(configs), deps=SlurmLeaseProbeDeps(node_configs=configs, run_on=run_on, now=lambda: 100.0)
+    )
+    assert states["node001"]["free_cpu"] == 17
+    assert states["node001"]["slurm_lease_expandable_slots"] == 17
+    assert states["node001"]["slurm_load_capped_cpu"] is True
+    assert states["node004"]["free_cpu"] == 66
+    assert states["node004"]["slurm_lease_expandable_slots"] == 66
+    assert states["node004"]["slurm_load_capped_cpu"] is True
+    assert states["node007"]["free_cpu"] == 0
+    assert states["node007"]["slurm_lease_expandable_slots"] == 0
+    assert states["node007"]["slurm_expandable_gpus"] == 0
+    assert states["node007"]["gpus"] == []
+    assert states["node007"]["slurm_load_capped_cpu"] is True
+
+    monkeypatch.setattr(sch, "NODES", configs)
+    cpu_task = dict(id="c1", project="unit", status="queued", cpu_cores=4, ram_mb=4000,
+                    est_vram_mb=0, allowed_nodes=["node007"])
+    assert sch.pick_placement(cpu_task, [states["node007"]]) is None
+    why = sch._explain_node_fit(cpu_task, states["node007"])
+    assert "free 0/32" in why and "load=32.7" in why and "slurm_alloc=16" in why
+
+    # Batch planning must exclude load-saturated node007 and size shards from true free cores.
+    plan = cpu_batch_plan(83, ["node001", "node004", "node007"], node_states=states)
+    by_node = {row["node"]: row["workers"] for row in plan}
+    assert by_node == {"node001": 17, "node004": 66}
+
+
+def test_shadow_load_ranking_and_qos_contenders_ignore_saturated_nodes(sch, tmp_path, monkeypatch):
+    configs = {
+        "node001": dict(slurm_lease=True, cpu_cores=96, physical_cores=96, reserved_cpu_cores=1,
+                        slurm_lease_max_lease_cpus=96, slurm_lease_root=str(tmp_path), slurm_lease_qos="research"),
+        "node002": dict(slurm_lease=True, cpu_cores=96, physical_cores=96, reserved_cpu_cores=1,
+                        slurm_lease_max_lease_cpus=96, slurm_lease_root=str(tmp_path), slurm_lease_qos="research"),
+        "node006": dict(slurm_lease=True, cpu_cores=96, physical_cores=96, reserved_cpu_cores=1,
+                        slurm_lease_max_lease_cpus=96, slurm_lease_root=str(tmp_path), slurm_lease_qos="research"),
+    }
+    rows = {
+        "node001": dict(alive=True, free_slots=48, expandable_slots=48, slurm_alloc_cpus=10,
+                        slurm_idle_cpus=182, free_ram_mb=120000, total_ram_mb=192000, loadavg=10.0),
+        "node002": dict(alive=True, free_slots=48, expandable_slots=48, slurm_alloc_cpus=0,
+                        slurm_idle_cpus=192, free_ram_mb=120000, total_ram_mb=192000, loadavg=60.0),
+        "node006": dict(alive=True, free_slots=48, expandable_slots=48, slurm_alloc_cpus=144,
+                        slurm_idle_cpus=48, free_ram_mb=120000, total_ram_mb=192000, loadavg=144.8),
+    }
+
+    def run_on(node, cmd, **kw):
+        if ".scripts_version" in cmd:
+            return 0, "", ""
+        return 0, json.dumps(dict(ok=True, nodes=rows, qos="research", qos_remaining_cpus=48,
+                                  user_slurm_jobs=0, max_slurm_jobs=10)), ""
+
+    states = probe_slurm_lease_nodes_batch(
+        list(configs), deps=SlurmLeaseProbeDeps(node_configs=configs, run_on=run_on, now=lambda: 100.0)
+    )
+    assert states["node001"]["free_cpu"] == 48
+    assert states["node002"]["free_cpu"] == 35
+    assert states["node006"]["free_cpu"] == 0
+    assert states["node006"]["slurm_lease_expandable_slots"] == 0
+
+    monkeypatch.setattr(sch, "NODES", configs)
+    task = dict(id="c2", project="unit", status="queued", cpu_cores=4, ram_mb=4000,
+                est_vram_mb=0, allowed_nodes=["node001", "node002", "node006"])
+    assert sch.pick_placement(task, list(states.values())) == ("node001", None)
+
+    plan = cpu_batch_plan(48, ["node001", "node002", "node006"], node_states=states)
+    assert {row["node"]: row["workers"] for row in plan} == {"node001": 24, "node002": 24}
+
+
+def test_cpu_cores_only_slurm_lease_node_respects_loadavg_and_reserved(tmp_path):
+    configs = {
+        "hpc1": dict(slurm_lease=True, cpu_cores=32, reserved_cpu_cores=2,
+                     slurm_lease_root=str(tmp_path), slurm_lease_qos="normal"),
+    }
+    rows = {
+        "hpc1": dict(alive=True, free_slots=32, expandable_slots=32, slurm_alloc_cpus=0,
+                     slurm_idle_cpus=32, free_ram_mb=64000, total_ram_mb=64000, loadavg=20.4),
+    }
+
+    def run_on(node, cmd, **kw):
+        if ".scripts_version" in cmd:
+            return 0, "", ""
+        return 0, json.dumps(dict(ok=True, nodes=rows, qos="normal", qos_remaining_cpus=None,
+                                  user_slurm_jobs=0, max_slurm_jobs=0)), ""
+
+    states = probe_slurm_lease_nodes_batch(
+        ["hpc1"], deps=SlurmLeaseProbeDeps(node_configs=configs, run_on=run_on, now=lambda: 100.0)
+    )
+    assert states["hpc1"]["free_cpu"] == 10
+    assert states["hpc1"]["slurm_lease_expandable_slots"] == 10
+    assert states["hpc1"]["slurm_load_capped_cpu"] is True
+
+
+def test_broker_rechecks_host_loadavg_and_pending_startup_without_double_counting_batch(
+        tmp_path, monkeypatch, capsys):
+    broker = {"__name__": "test_broker"}
+    exec(LEASE_BROKER_SOURCE, broker)
+
+    req = dict(node="node007", task_key="fresh", reserved_slots=4, physical_worker_limit=32)
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(req)))
+    broker.update(_query_user_jobs=lambda *a: {},
+                  _scan_leases=lambda *a, **kw: [],
+                  _query_slurm_nodes=lambda *a: {"node007": dict(up=True, slurm_alloc_cpus=16, loadavg=32.7)})
+    broker["cmd_launch"](SimpleNamespace(lease_root=str(tmp_path), slurm_bin_dir=""))
+    result = json.loads(capsys.readouterr().out)
+    assert result["ok"] is False
+    assert "physical_free=0" in result["error"] and "load=32.7" in result["error"]
+
+    req2 = dict(node="node004", task_key="second", reserved_slots=40, physical_worker_limit=95)
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(req2)))
+    starting = dict(node="node004", healthy=False, starting=True, slurm_state="PENDING",
+                    slots_used=40, slots_free=0, active_keys={"first": 40}, reservations={})
+    broker.update(_scan_leases=lambda *a, **kw: [starting],
+                  _query_slurm_nodes=lambda *a: {"node004": dict(up=True, slurm_alloc_cpus=0, loadavg=29.3)})
+    broker["cmd_launch"](SimpleNamespace(lease_root=str(tmp_path), slurm_bin_dir=""))
+    result2 = json.loads(capsys.readouterr().out)
+    assert result2["ok"] is False
+    assert "physical_free=26" in result2["error"]
+
+    now = 1000.0
+    step_lease = dict(
+        node="node007", healthy=True, starting=False, slurm_state="RUNNING",
+        slots_used=4, slots_free=2,
+        active_keys={"35_9.batch": 4},
+        heartbeat={"ts": now, "host": {"loadavg": 4.0}, "tasks": {"35_9.batch": {"external": True, "alive": True}}},
+        reservations={"35_9.batch": {"task_id": "35_9.batch", "reserved_at": now - 1.0, "reserved_slots": 4}},
+    )
+    assert broker["_load_pending_cpus"]([step_lease], now, 1) == 0.0
+    child_lease = dict(
+        node="node004", healthy=True, starting=False, slurm_state="RUNNING",
+        slots_used=40, slots_free=0,
+        active_keys={"client:t1": 40},
+        heartbeat={"ts": now, "host": {"loadavg": 29.0}, "tasks": {"client:t1": {"alive": True}}},
+        reservations={"client:t1": {"task_id": "t1", "reserved_at": now - 10.0, "reserved_slots": 40}},
+    )
+    pending = broker["_load_pending_cpus"]([child_lease], now, 1)
+    assert 33.0 <= pending <= 35.0
+    child_lease["reservations"]["client:t1"]["reserved_at"] = now - 200.0
+    assert broker["_load_pending_cpus"]([child_lease], now, 1) == 0.0

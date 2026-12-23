@@ -447,15 +447,38 @@ def probe_slurm_lease_nodes_batch(
                 row = add_batch_offers(row, sample, deps.now())
             total_cpu = int(info.get("cpu_cores") or row.get("slurm_total_cpus") or 1)
             free_slots = max(0, min(total_cpu, int(row.get("free_slots") or 0)))
-            # zndx exposes SMT threads as Slurm CPUs. Budget one physical
-            # core per worker, including other users' allocations. An idle
-            # slot in our own allocation is available for reuse.
+            reserved_cpu = max(0, int(info.get("reserved_cpu_cores") or 0))
+            try:
+                loadavg = float(row.get("loadavg") or 0.0)
+                if not math.isfinite(loadavg) or loadavg < 0.0:
+                    loadavg = 0.0
+            except (TypeError, ValueError):
+                loadavg = 0.0
+            try:
+                load_pending = float(row.get("load_pending_cpus") or 0.0)
+                if not math.isfinite(load_pending) or load_pending < 0.0:
+                    load_pending = 0.0
+            except (TypeError, ValueError):
+                load_pending = 0.0
+            observed_used = int(round(loadavg + load_pending))
+            # Budget one physical core per worker against both Slurm allocations
+            # and real host loadavg (catching out-of-Slurm shadow processes or
+            # oversubscribed jobs). An idle slot in our own allocation remains
+            # available for reuse.
             physical = int(info.get("physical_cores") or 0)
+            load_capped = False
             if physical and row.get("slurm_alloc_cpus") is not None:
                 committed = max(0, int(row["slurm_alloc_cpus"])
                                 - int(row.get("lease_slots_free") or 0) * cpus_per_slot)
-                free_slots = min(free_slots, max(0, physical - committed
-                                 - int(info.get("reserved_cpu_cores") or 0)))
+                alloc_free = max(0, physical - committed - reserved_cpu)
+                load_free = max(0, physical - observed_used - reserved_cpu)
+                load_capped = load_free < min(free_slots, alloc_free)
+                free_slots = min(free_slots, alloc_free, load_free)
+            else:
+                load_free = max(0, total_cpu - observed_used - reserved_cpu)
+                load_capped = load_free < free_slots
+                free_slots = min(free_slots, load_free)
+            expandable_slots = min(int(row.get("expandable_slots") or 0), free_slots)
             probed_total_ram = int(row.get("total_ram_mb") or 0)
             free_ram = int(row.get("free_ram_mb") or 0)
             declared_ram = int(info.get("ram_mb") or 0)
@@ -472,7 +495,7 @@ def probe_slurm_lease_nodes_batch(
             gpu_cards: list[dict] = []
             monitor_gpus: list[dict] = []
             expandable_gpus = int(row.get("expandable_gpus") or 0)
-            if free_slots <= 0:
+            if free_slots <= 0 or expandable_slots <= 0:
                 expandable_gpus = 0
             if cfg["gpus_enabled"]:
                 raw_lease_cards = list(row.get("lease_gpu_cards") or [])
@@ -546,7 +569,7 @@ def probe_slurm_lease_nodes_batch(
                 "total_ram_mb": total_ram,
                 "free_cpu": free_slots,
                 "total_cpu": total_cpu,
-                "loadavg": float(row.get("loadavg") or 0.0),
+                "loadavg": loadavg,
                 "cores": int(row.get("cores") or row.get("slurm_total_cpus") or total_cpu),
                 "probe_source": "slurm_lease",
                 "cpu_probe_started_at": probe_started_at,
@@ -565,7 +588,7 @@ def probe_slurm_lease_nodes_batch(
                 "slurm_lease_max_cpus": cfg["max_lease_cpus"],
                 "slurm_lease_chunk_cpus": int(info.get("slurm_lease_chunk_cpus") or 8),
                 "slurm_lease_job_ids": list(row.get("lease_job_ids") or []),
-                "slurm_lease_expandable_slots": int(row.get("expandable_slots") or 0),
+                "slurm_lease_expandable_slots": expandable_slots,
                 "slurm_qos": data.get("qos"),
                 "slurm_qos_cpus_used": int(data.get("qos_cpus_used") or 0),
                 "slurm_qos_max_total_cpus": int(data.get("qos_max_total_cpus") or 0),
@@ -573,6 +596,10 @@ def probe_slurm_lease_nodes_batch(
                 "slurm_user_jobs": int(data.get("user_slurm_jobs") or 0),
                 "slurm_max_jobs": int(data.get("max_slurm_jobs") or 0),
             }
+            if load_capped:
+                node_res["slurm_load_capped_cpu"] = True
+            if load_pending > 0:
+                node_res["slurm_load_pending_cpus"] = load_pending
             if monitor_gpus:
                 node_res["monitor_gpus"] = monitor_gpus
             if cfg["gpus_enabled"] or int(row.get("slurm_total_gpus") or 0) > 0:
@@ -816,9 +843,10 @@ class SlurmLeaseBackend:
             "lease_start_timeout_s": cfg["lease_start_timeout_s"],
             "agent_python": cfg["agent_python"],
         }
-        if int(info.get("physical_cores") or 0) > 0:
+        worker_budget = int(info.get("physical_cores") or info.get("cpu_cores") or 0)
+        if worker_budget > 0:
             broker_payload["physical_worker_limit"] = max(
-                0, int(info["physical_cores"]) - int(info.get("reserved_cpu_cores") or 0)
+                0, worker_budget - int(info.get("reserved_cpu_cores") or 0)
             )
 
         try:

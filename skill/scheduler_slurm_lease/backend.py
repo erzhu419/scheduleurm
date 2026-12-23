@@ -761,6 +761,7 @@ class SlurmLeaseBackend:
         task_id = str(task.get("id") or "task")
         task_key = f"{client_id}:{task_id}:{launch_token[:12]}"
         log_path = _lease_log_path(resolved_lease_root, task_id, launch_token)
+        progress_file = f"{log_path}.progress.json"
         status_path = _lease_exit_status_path(resolved_lease_root, task_id, launch_token)
         wrapped_cmd = _completion_wrapper(inner, status_path, launch_token)
 
@@ -780,6 +781,7 @@ class SlurmLeaseBackend:
         env_dict: dict[str, str] = {
             "SCHEDULEURM_TASK_ID": task_id,
             "SCHEDULEURM_LAUNCH_TOKEN": launch_token,
+            "SCHEDULEURM_PROGRESS_FILE": progress_file,
         }
         if need_gpus == 0:
             env_dict["CUDA_VISIBLE_DEVICES"] = ""
@@ -901,6 +903,7 @@ class SlurmLeaseBackend:
         task["exit_status_path"] = status_path
         task["exit_status_token"] = launch_token
         task["log_path"] = log_path
+        task["progress_file"] = progress_file
         task["status"] = "running"
         task["started_at"] = received_at
         remote_started = resp.get("started_at")

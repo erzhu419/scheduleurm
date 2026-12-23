@@ -55,6 +55,12 @@ jobs:
         run: |
           /tmp/scheduleurm-release-venv/bin/python -m pip install pytest
           PYTHONPATH=. /tmp/scheduleurm-release-venv/bin/python -m pytest -q \
+            skill/tests/test_eta_live_progress.py \
+            skill/tests/test_scheduler_eta_refresh.py \
+            skill/tests/test_scheduler_eta_state.py \
+            skill/tests/test_scheduler_eta_tail_snapshot.py \
+            skill/tests/test_scheduler_local_launch.py \
+            skill/tests/test_scheduler_submit_task.py \
             skill/tests/test_public_node_config.py \
             skill/tests/test_scheduler_slurm_lease.py \
             skill/tests/test_scheduler_slurm_lease_discovery.py \

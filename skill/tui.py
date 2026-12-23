@@ -180,7 +180,7 @@ def _fmt_eta(t, hist):
         if t.get("auto_adopted"):
             return f"{_fmt_min(elapsed)}+ ?"
         if not expected:
-            return f"{_fmt_min(elapsed)}+"
+            return f"{_fmt_min(elapsed)}+{progress}"
         if elapsed >= expected:
             # Ran past the EWMA prediction. Showing "~0s (100%)" was misleading — the run is
             # not 100% done, the prediction was wrong. Surface the overrun instead so user can

@@ -1622,38 +1622,82 @@ def structured_training_projection(tail_text: str, elapsed_s: float,
     }
 
 
-def structured_progress_projection(tail_text: str, elapsed_s: float,
-                                   cmd: Optional[str] = None) -> Optional[dict]:
-    """Project ordinary JSON/dict progress and the project-independent log contract."""
-    pairs = (
-        ("current", ("total",), "unit"),
-        ("completed", ("total",), "unit"),
-        ("epoch", ("epochs", "total_epochs", "max_epochs", "num_epochs", "n_epochs"), "epoch"),
-        ("episode", ("episodes", "total_episodes", "max_episodes", "cs_episodes"), "episode"),
-        ("step", ("total_steps", "max_steps", "num_steps", "n_steps"), "step"),
-        ("iteration", ("iterations", "max_iters", "num_iters", "n_iters"), "iteration"),
-        ("iter", ("iterations", "max_iters", "num_iters", "n_iters"), "iteration"),
-        ("phase_updates", ("phase_total",), "update"),
-        ("offline_updates", ("total_offline_updates",), "update"),
+_PROGRESS_FILE_START = "===ETA_PROGRESS_FILE==="
+_PROGRESS_FILE_END = "===ETA_PROGRESS_FILE_END==="
+_ARTIFACT_PROGRESS_START = "===ETA_ARTIFACT_PROGRESS==="
+_ARTIFACT_PROGRESS_END = "===ETA_ARTIFACT_PROGRESS_END==="
+
+
+def _extract_marked_block(tail_text: str, start_marker: str, end_marker: str) -> str:
+    if not tail_text or start_marker not in tail_text:
+        return ""
+    _, _, rest = tail_text.partition(start_marker)
+    block, _, _ = rest.partition(end_marker)
+    return block.strip()
+
+
+def _has_authoritative_progress_channel(tail_text: str) -> bool:
+    if not tail_text:
+        return False
+    return (
+        bool(_extract_marked_block(tail_text, _PROGRESS_FILE_START, _PROGRESS_FILE_END))
+        or bool(_extract_marked_block(tail_text, _ARTIFACT_PROGRESS_START, _ARTIFACT_PROGRESS_END))
+        or "SCHEDULEURM_PROGRESS " in tail_text
     )
-    points, latest = [], None
+
+
+_STRUCTURED_PROGRESS_PAIRS = (
+    ("current", ("total",), "unit"),
+    ("completed", ("total", "total_items", "total_units"), "unit"),
+    ("done", ("total", "total_items", "total_units"), "unit"),
+    ("finished", ("total", "total_items", "total_units"), "unit"),
+    ("epoch", ("epochs", "total_epochs", "max_epochs", "num_epochs", "n_epochs"), "epoch"),
+    ("episode", ("episodes", "total_episodes", "max_episodes", "cs_episodes"), "episode"),
+    ("step", ("total_steps", "max_steps", "num_steps", "n_steps"), "step"),
+    ("iteration", ("iterations", "max_iters", "num_iters", "n_iters"), "iteration"),
+    ("iter", ("iterations", "max_iters", "num_iters", "n_iters"), "iteration"),
+    ("shard", ("total_shards", "shards", "num_shards", "n_shards"), "shard"),
+    ("case", ("total_cases", "cases", "num_cases", "n_cases"), "case"),
+    ("sample", ("total_samples", "samples", "num_samples", "n_samples"), "sample"),
+    ("item", ("total_items", "items", "num_items", "n_items"), "item"),
+    ("batch", ("total_batches", "batches", "num_batches", "n_batches"), "batch"),
+    ("phase_updates", ("phase_total",), "update"),
+    ("offline_updates", ("total_offline_updates",), "update"),
+)
+
+
+def _parse_structured_rows(
+    text: str,
+    *,
+    cmd: Optional[str],
+    protocol: dict,
+    marker: Any,
+    allow_fraction: bool = False,
+) -> tuple[list[tuple[int, float]], Optional[tuple[dict, int, int, str, str]]]:
+    points: list[tuple[int, float]] = []
+    latest: Optional[tuple[dict, int, int, str, str]] = None
     context = None
-    document = _eta_protocol_document(tail_text)
-    protocol = _eta_protocol_budget(document) or _thesis_episode_protocol(cmd) or {}
-    marker = _SCHEDULEURM_ETA_TOTAL_RE.search(tail_text + "\n" + (cmd or ""))
-    for line in tail_text.splitlines():
+    for raw_line in (text or "").splitlines():
+        line = raw_line.strip()
+        is_contract_line = False
         if line.startswith("SCHEDULEURM_PROGRESS "):
-            line = line[len("SCHEDULEURM_PROGRESS "):]
+            line = line[len("SCHEDULEURM_PROGRESS "):].strip()
+            is_contract_line = True
         if not line.startswith("{"):
             continue
         row = _structured_progress_row(line)
         if not row:
             continue
-        for key, totals, unit in pairs:
+        matched = False
+        for key, totals, unit in _STRUCTURED_PROGRESS_PAIRS:
             if key not in row or isinstance(row[key], bool):
                 continue
             total = next((row[name] for name in totals if row.get(name) is not None), None)
-            if total is None and key in ("current", "completed") and marker:
+            # Inside the same JSON object, an explicit "total" field pairs
+            # unambiguously with the counter key (e.g. {"step": 71, "total": 128}).
+            if total is None and row.get("total") is not None and not isinstance(row.get("total"), bool):
+                total = row.get("total")
+            if total is None and key in ("current", "completed", "done", "finished") and marker:
                 total = marker.group(1)
             if total is None and cmd:
                 command_totals = totals + (("offline_updates",) if key == "offline_updates" else ())
@@ -1674,38 +1718,207 @@ def structured_progress_projection(tail_text: str, elapsed_s: float,
                 continue
             if total <= 0 or not 0 <= current <= total or not math.isfinite(stamp):
                 continue
-            new_context = (key, total, row.get("phase"), row.get("phase_index"))
+            new_context = (key, total, row.get("phase"), row.get("phase_index"), row.get("phase_count"))
             if context != new_context or (points and
                     (current < points[-1][0] or stamp < points[-1][1])):
                 points = []
             context = new_context
-            latest = (row, current, total, str(row.get("unit") or unit))
+            latest = (row, current, total, str(row.get("unit") or unit), key)
             if stamp >= 0:
                 if points and current == points[-1][0]:
                     points[-1] = (current, stamp)
                 else:
                     points.append((current, stamp))
+            matched = True
             break
-    if latest is None:
-        return None
-    row, current, total, unit = latest
+        if not matched and (allow_fraction or is_contract_line):
+            frac = None
+            if row.get("fraction") is not None and not isinstance(row.get("fraction"), bool):
+                try:
+                    val = float(row["fraction"])
+                    if 0.0 <= val <= 1.0 and math.isfinite(val):
+                        frac = val
+                except (ValueError, TypeError):
+                    pass
+            elif (row.get("pct") is not None or row.get("percent") is not None):
+                raw_pct = row.get("pct") if row.get("pct") is not None else row.get("percent")
+                if not isinstance(raw_pct, bool):
+                    try:
+                        val = float(raw_pct)
+                        if 0.0 <= val <= 100.0 and math.isfinite(val):
+                            frac = val / 100.0
+                    except (ValueError, TypeError):
+                        pass
+            if frac is not None:
+                try:
+                    stamp = float(row.get("elapsed_seconds", row.get("elapsed_s", row.get("wall_seconds", -1))))
+                except (ValueError, TypeError):
+                    stamp = -1.0
+                if math.isfinite(stamp):
+                    current, total = int(round(frac * 10000)), 10000
+                    new_context = ("fraction", total, row.get("phase"), row.get("phase_index"), row.get("phase_count"))
+                    if context != new_context or (points and
+                            (current < points[-1][0] or stamp < points[-1][1])):
+                        points = []
+                    context = new_context
+                    latest = (row, current, total, str(row.get("unit") or "pct"), "fraction")
+                    if stamp >= 0:
+                        if points and current == points[-1][0]:
+                            points[-1] = (current, stamp)
+                        else:
+                            points.append((current, stamp))
+    return points, latest
+
+
+def _structured_whole_job_gate(row: dict, protocol: dict) -> tuple[bool, float, bool]:
     native_eta = row.get("remaining_seconds")
     future_eta = row.get("remaining_phases_seconds")
     if native_eta is None and future_eta is None and protocol.get("evaluation"):
-        return None
+        return False, 0.0, False
     try:
         unfinished_phases = int(row.get("phase_index", 1)) < int(row.get("phase_count", 1))
         if native_eta is None and unfinished_phases and future_eta is None:
-            return None
+            return False, 0.0, True
         future_s = float(future_eta or 0)
         if future_s < 0 or not math.isfinite(future_s):
-            return None
+            return False, 0.0, unfinished_phases
+        return True, future_s, unfinished_phases
+    except (ValueError, TypeError):
+        return False, 0.0, False
+
+
+def parse_progress_observation(tail_text: str, cmd: Optional[str] = None) -> Optional[dict]:
+    """Extract the highest-priority (current, total) observation for scheduler-side time-series."""
+    document = _eta_protocol_document(tail_text)
+    protocol = _eta_protocol_budget(document) or _thesis_episode_protocol(cmd) or {}
+    marker = _SCHEDULEURM_ETA_TOTAL_RE.search((tail_text or "") + "\n" + (cmd or ""))
+
+    for start_m, end_m, source_name in (
+        (_PROGRESS_FILE_START, _PROGRESS_FILE_END, "progress_file_window"),
+        (_ARTIFACT_PROGRESS_START, _ARTIFACT_PROGRESS_END, "artifact_progress"),
+    ):
+        block = _extract_marked_block(tail_text, start_m, end_m)
+        if not block:
+            continue
+        _pts, latest = _parse_structured_rows(
+            block, cmd=cmd, protocol=protocol, marker=marker, allow_fraction=True,
+        )
+        if latest is not None:
+            row, current, total, unit, key = latest
+            ok_whole, future_s, unfinished = _structured_whole_job_gate(row, protocol)
+            ctx = f"{source_name}:{key}:{total}:{row.get('phase')}:{row.get('phase_index')}/{row.get('phase_count')}"
+            return {
+                "current": current,
+                "total": total,
+                "unit": unit,
+                "context": ctx,
+                "source": source_name,
+                "authoritative": True,
+                "whole_job_ok": ok_whole,
+                "future_s": future_s,
+                "unfinished_phases": unfinished,
+            }
+
+    if "SCHEDULEURM_PROGRESS " in (tail_text or ""):
+        contract_lines = "\n".join(
+            line for line in tail_text.splitlines()
+            if line.strip().startswith("SCHEDULEURM_PROGRESS ")
+        )
+        _pts, latest = _parse_structured_rows(
+            contract_lines, cmd=cmd, protocol=protocol, marker=marker, allow_fraction=True,
+        )
+        if latest is not None:
+            row, current, total, unit, key = latest
+            ok_whole, future_s, unfinished = _structured_whole_job_gate(row, protocol)
+            ctx = f"contract:{key}:{total}:{row.get('phase')}:{row.get('phase_index')}/{row.get('phase_count')}"
+            return {
+                "current": current,
+                "total": total,
+                "unit": unit,
+                "context": ctx,
+                "source": "observed_progress_window",
+                "authoritative": True,
+                "whole_job_ok": ok_whole,
+                "future_s": future_s,
+                "unfinished_phases": unfinished,
+            }
+
+    _pts, latest = _parse_structured_rows(
+        tail_text, cmd=cmd, protocol=protocol, marker=marker, allow_fraction=False,
+    )
+    if latest is not None:
+        row, current, total, unit, key = latest
+        ok_whole, future_s, unfinished = _structured_whole_job_gate(row, protocol)
+        ctx = f"json:{key}:{total}:{row.get('phase')}:{row.get('phase_index')}/{row.get('phase_count')}"
+        return {
+            "current": current,
+            "total": total,
+            "unit": unit,
+            "context": ctx,
+            "source": "observed_progress_window",
+            "authoritative": False,
+            "whole_job_ok": ok_whole,
+            "future_s": future_s,
+            "unfinished_phases": unfinished,
+        }
+
+    progress = None if "ACTION_RISK_" in (tail_text or "") else parse_progress(tail_text, cmd=cmd)
+    if progress is not None:
+        current, total = progress
+        if total > 0 and 0 <= current <= total:
+            return {
+                "current": int(current),
+                "total": int(total),
+                "unit": "unit",
+                "context": f"regex:{total}",
+                "source": "observed_progress_window",
+                "authoritative": False,
+                "whole_job_ok": True,
+                "future_s": 0.0,
+                "unfinished_phases": False,
+            }
+    return None
+
+
+def structured_progress_projection(tail_text: str, elapsed_s: float,
+                                   cmd: Optional[str] = None) -> Optional[dict]:
+    """Project ordinary JSON/dict progress and the project-independent log contract."""
+    document = _eta_protocol_document(tail_text)
+    protocol = _eta_protocol_budget(document) or _thesis_episode_protocol(cmd) or {}
+    marker = _SCHEDULEURM_ETA_TOTAL_RE.search((tail_text or "") + "\n" + (cmd or ""))
+
+    pf_block = _extract_marked_block(tail_text, _PROGRESS_FILE_START, _PROGRESS_FILE_END)
+    art_block = _extract_marked_block(tail_text, _ARTIFACT_PROGRESS_START, _ARTIFACT_PROGRESS_END)
+    if pf_block:
+        source_default = "progress_file"
+        points, latest = _parse_structured_rows(
+            pf_block, cmd=cmd, protocol=protocol, marker=marker, allow_fraction=True,
+        )
+    elif art_block:
+        source_default = "artifact_progress"
+        points, latest = _parse_structured_rows(
+            art_block, cmd=cmd, protocol=protocol, marker=marker, allow_fraction=True,
+        )
+    else:
+        source_default = "progress_window"
+        points, latest = _parse_structured_rows(
+            tail_text, cmd=cmd, protocol=protocol, marker=marker, allow_fraction=False,
+        )
+    if latest is None:
+        return None
+    row, current, total, unit, _key = latest
+    native_eta = row.get("remaining_seconds")
+    ok_whole, future_s, unfinished_phases = _structured_whole_job_gate(row, protocol)
+    if not ok_whole:
+        return None
+    try:
         if native_eta is not None:
             eta_s = float(native_eta)
             if eta_s < 0 or not math.isfinite(eta_s):
                 return None
             return {
-                "source": "inline_eta", "eta_s": int(eta_s),
+                "source": "progress_file" if pf_block else "inline_eta",
+                "eta_s": int(eta_s),
                 "total_s": int(max(0, elapsed_s) + eta_s),
                 "current": current, "total_units": total,
                 "unit_s": 0.0,
@@ -1715,7 +1928,7 @@ def structured_progress_projection(tail_text: str, elapsed_s: float,
         return None
     if current == total:
         return {
-            "source": "progress_window", "eta_s": int(future_s),
+            "source": source_default, "eta_s": int(future_s),
             "total_s": int(max(0, elapsed_s) + future_s),
             "current": current, "total_units": total,
             "unit_s": 0.0,
@@ -1731,7 +1944,7 @@ def structured_progress_projection(tail_text: str, elapsed_s: float,
     unit_s = window_s / delta
     eta_s = int((total - current) * unit_s + future_s)
     return {
-        "source": "progress_window", "eta_s": eta_s,
+        "source": source_default, "eta_s": eta_s,
         "total_s": int(max(0, elapsed_s) + eta_s),
         "current": current, "total_units": total, "unit_s": unit_s,
         "window_points": len(window),
@@ -1802,7 +2015,7 @@ def compute_eta_seconds(tail_text: str,
     """
     elapsed = max(1.0, float(elapsed_s))  # avoid div-by-zero
 
-    if "SCHEDULEURM_PROGRESS " in tail_text:
+    if _has_authoritative_progress_channel(tail_text):
         projection = structured_progress_projection(tail_text, elapsed, cmd=cmd)
         return (int(projection["eta_s"]) if projection is not None
                 else int(max(0, float(fallback_ewma_s or 0) - elapsed)))
@@ -1916,7 +2129,7 @@ def runtime_projection(tail_text: str,
     tqdm's smoothed estimate, then `total_s = elapsed_s + remaining_s`.
     """
     elapsed = max(0.0, float(elapsed_s or 0))
-    if "SCHEDULEURM_PROGRESS " in tail_text:
+    if _has_authoritative_progress_channel(tail_text):
         return structured_progress_projection(tail_text, elapsed, cmd=cmd)
     for projection in (
         structured_training_projection(tail_text, elapsed, cmd=cmd),
@@ -2070,7 +2283,7 @@ def runtime_projection_from_log(log_text: str,
             structured["total_s"] = int(max(0, stamps[-1] if stamps else 0) + structured["eta_s"])
         structured["source"] = "local_test_progress"
         return structured
-    if "SCHEDULEURM_PROGRESS " in log_text:
+    if _has_authoritative_progress_channel(log_text):
         return None
     tqdm_times = parse_tqdm_elapsed_remaining(log_text)
     progress = parse_progress(log_text, cmd=cmd)

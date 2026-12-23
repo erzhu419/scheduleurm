@@ -164,6 +164,31 @@ def _add_submit_parser(sub, deps: SchedulerCliDeps) -> None:
         dest="test_log",
         help="Local preflight/test log containing tqdm/progress output. Parsed at submit time and recorded into runtime history so ETA/walltime use the local test profile before the real experiment launches.",
     )
+    parser.add_argument(
+        "--progress-glob",
+        dest="progress_glob",
+        default="",
+        help=(
+            "Zero-code-edit ETA: glob pattern on the target node (absolute or relative to --cwd) "
+            "whose matching artifact file count tracks outer-loop completed units. Pair with --progress-total."
+        ),
+    )
+    parser.add_argument(
+        "--progress-jsonl",
+        dest="progress_jsonl",
+        default="",
+        help=(
+            "Zero-code-edit ETA: JSONL/text file on the target node (absolute or relative to --cwd) "
+            "whose non-empty line count tracks outer-loop completed units. Pair with --progress-total."
+        ),
+    )
+    parser.add_argument(
+        "--progress-total",
+        dest="progress_total",
+        type=int,
+        default=None,
+        help="Total outer-loop units expected for --progress-glob or --progress-jsonl.",
+    )
     parser.add_argument("--test-peak-vram-mb", dest="test_peak_vram_mb", type=int, help="Peak VRAM observed during local preflight. Recorded into signature history before sizing this submit.")
     parser.add_argument("--test-peak-ram-mb", dest="test_peak_ram_mb", type=int, help="Peak RAM observed during local preflight. Recorded into signature history before sizing this submit.")
     parser.add_argument("--test-cpu", dest="test_cpu", type=int, help="CPU cores observed during local preflight. Recorded into signature history before sizing this submit.")

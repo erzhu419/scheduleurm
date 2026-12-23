@@ -19,10 +19,16 @@ def test_eta_source_helpers_group_internal_sources_for_display():
     assert eta_source_tag("freqduet_shard") == "live"
     assert eta_source_tag("bapr_fork_protocol") == "live"
     assert eta_source_tag("kg_inner_progress") == "live"
+    assert eta_source_tag("progress_file_window") == "live"
+    assert eta_source_tag("artifact_progress") == "live"
+    assert eta_source_tag("observed_progress_window") == "live"
     assert eta_source_tag("runtime_history_overrun") == "hist"
     assert eta_source_tag("peer_progress") == "hist"
     assert eta_source_tag("closest_runtime") == "hist"
     assert eta_confidence_for_source("tqdm") == "high"
+    assert eta_confidence_for_source("progress_file_window") == "high"
+    assert eta_confidence_for_source("artifact_progress") == "high"
+    assert eta_confidence_for_source("observed_progress_window") == "medium"
     assert eta_confidence_for_source("progress_rate") == "medium"
     assert eta_confidence_for_source("bapr_fork_protocol") == "medium"
     assert eta_confidence_for_source("kg_inner_progress") == "medium"
@@ -36,6 +42,8 @@ def test_eta_formatting_boundaries():
     assert fmt_eta_seconds(3600) == "1.0h"
     assert fmt_eta_seconds(86400) == "1.0d"
     assert format_task_eta({"eta_seconds": 90, "eta_source": "inline_eta"}) == "eta~1.5m/live"
+    assert format_task_eta({"eta_seconds": 1800, "eta_source": "runtime_history_overrun"}) == "eta~overrun/hist"
+    assert format_task_eta({"eta_seconds": 900, "eta_source": "duration_ewma_overrun"}) == "eta~overrun/hist"
     assert format_task_eta({"eta_seconds": 0, "eta_source": "inline_eta"}) == ""
 
 
@@ -45,6 +53,8 @@ def test_clear_live_eta_fields_removes_running_eta_and_projection():
         "eta_seconds": 10,
         "eta_source": "progress_rate",
         "eta_confidence": "medium",
+        "eta_progress_samples": [{"ts": 1.0, "cur": 1, "tot": 10}],
+        "eta_progress_resets": 1,
         "last_progress_line": "Iter 1",
         "runtime_est_source": "progress_rate",
         "runtime_total_s_est": 100,

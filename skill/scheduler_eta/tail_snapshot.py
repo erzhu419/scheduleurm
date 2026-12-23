@@ -34,6 +34,21 @@ class EtaTailSnapshotDeps:
     notify: Callable[..., Any]
 
 
+def _resolve_remote_task_path(
+    task: dict,
+    node: str,
+    raw_path: Any,
+    remote_path_for_node: Callable[[str, str], str],
+) -> str:
+    value = str(raw_path or "").strip()
+    if not value:
+        return ""
+    path = PurePosixPath(value)
+    if not path.is_absolute():
+        path = PurePosixPath(task.get("cwd") or ".") / path
+    return remote_path_for_node(node, str(path))
+
+
 def _protocol_paths(task: dict, node: str,
                     remote_path_for_node: Callable[[str, str], str]) -> list[str]:
     tokens = shlex.split(task.get("cmd") or "")
@@ -230,31 +245,87 @@ for item in json.loads(base64.b64decode(sys.argv[1])):
                 break
             except (OSError, ValueError, AttributeError):
                 continue
-    try:
-        with open(item['path'], 'rb') as handle:
-            handle.seek(0, 2)
-            size = handle.tell()
-            handle.seek(max(0, size - item['bytes']))
-            tail = handle.read(item['bytes'])
-            context = deque(maxlen=item['limit'])
-            saved = deque(maxlen=100)
-            if size:
-                pattern = re.compile(item['pattern'].encode()) if item['pattern'] else None
-                handle.seek(0)
-                for line in handle:
-                    if pattern and pattern.search(line):
-                        context.append(line)
-                    if b'Results saved to:' in line:
-                        saved.append(line)
-    except OSError:
-        if not protocol:
-            continue
-        tail, context, saved = b'', [], []
+    progress_file_block = ''
+    pfile = item.get('progress_file') or ''
+    if pfile:
+        try:
+            with open(pfile, 'rb') as handle:
+                raw_pf = handle.read(16384).decode('utf-8', errors='replace').strip()
+            if raw_pf:
+                progress_file_block = '===ETA_PROGRESS_FILE===\\n' + raw_pf + '\\n===ETA_PROGRESS_FILE_END===\\n'
+        except OSError:
+            pass
+    artifact_block = ''
+    art_total = int(item.get('progress_total') or 0)
+    if art_total > 0:
+        pglob = item.get('progress_glob') or ''
+        pjsonl = item.get('progress_jsonl') or ''
+        if pglob:
+            try:
+                art_count = len(glob.glob(pglob, recursive=True))
+                artifact_block = (
+                    '===ETA_ARTIFACT_PROGRESS===\\n'
+                    + json.dumps({'current': art_count, 'total': art_total, 'unit': 'artifact'})
+                    + '\\n===ETA_ARTIFACT_PROGRESS_END===\\n'
+                )
+            except OSError:
+                pass
+        elif pjsonl:
+            try:
+                art_count = 0
+                with open(pjsonl, 'rb') as handle:
+                    for raw_line in handle:
+                        if raw_line.strip():
+                            art_count += 1
+            except OSError:
+                art_count = 0
+            artifact_block = (
+                '===ETA_ARTIFACT_PROGRESS===\\n'
+                + json.dumps({'current': art_count, 'total': art_total, 'unit': 'row'})
+                + '\\n===ETA_ARTIFACT_PROGRESS_END===\\n'
+            )
+    tail, context, progress_lines, saved = b'', [], [], []
+    log_path = item.get('path') or ''
+    if log_path:
+        try:
+            with open(log_path, 'rb') as handle:
+                handle.seek(0, 2)
+                size = handle.tell()
+                tail_start = max(0, size - item['bytes'])
+                handle.seek(tail_start)
+                tail = handle.read(item['bytes'])
+                context = deque(maxlen=item['limit'])
+                progress_lines = deque(maxlen=40)
+                saved = deque(maxlen=100)
+                if size:
+                    pattern = re.compile(item['pattern'].encode()) if item['pattern'] else None
+                    handle.seek(0)
+                    pos = 0
+                    for line in handle:
+                        line_start = pos
+                        pos += len(line)
+                        if pattern and pattern.search(line):
+                            context.append(line)
+                        if line_start < tail_start and b'SCHEDULEURM_PROGRESS ' in line:
+                            progress_lines.append(line)
+                        if b'Results saved to:' in line:
+                            saved.append(line)
+        except OSError:
+            if not (protocol or progress_file_block or artifact_block):
+                continue
+    elif not (protocol or progress_file_block or artifact_block):
+        continue
     print('===ETA_LOG_' + item['id'] + '===')
     if protocol:
         print(protocol.rstrip())
+    if progress_file_block:
+        print(progress_file_block.rstrip())
+    if artifact_block:
+        print(artifact_block.rstrip())
     sys.stdout.flush()
-    sys.stdout.buffer.write(b''.join(context) + tail + b'\\n' + b''.join(saved) + b'\\n')
+    sys.stdout.buffer.write(
+        b''.join(context) + b''.join(progress_lines) + tail + b'\\n' + b''.join(saved) + b'\\n'
+    )
     sys.stdout.buffer.flush()
 """
 
@@ -270,12 +341,43 @@ def eta_tail_outputs_by_node(by_node: dict, *, deps: EtaTailOutputDeps) -> dict:
             for task, log_path in entries:
                 tid = task["id"]
                 parts.append(f"Write-Output {deps.ps_quote(f'===ETA_LOG_{tid}===')}")
-                parts.append(
-                    deps.windows_tail_ps(
-                        deps.windows_path_for_task(task, log_path),
-                        max_bytes=4096,
+                pfile = str(task.get("progress_file") or (f"{log_path}.progress.json" if log_path else "") or "")
+                if pfile:
+                    win_pf = deps.windows_path_for_task(task, pfile)
+                    parts.append(
+                        f"$pf={deps.ps_quote(win_pf)}; "
+                        "if (Test-Path -LiteralPath $pf) { "
+                        "$pft=([IO.File]::ReadAllText($pf)).Trim(); "
+                        "if ($pft) { Write-Output '===ETA_PROGRESS_FILE==='; "
+                        "Write-Output $pft; Write-Output '===ETA_PROGRESS_FILE_END===' } }"
                     )
-                )
+                art_total = int(task.get("progress_total") or 0)
+                if art_total > 0 and task.get("progress_glob"):
+                    win_pg = deps.windows_path_for_task(task, str(task["progress_glob"]))
+                    parts.append(
+                        f"$pg={deps.ps_quote(win_pg)}; "
+                        "$pgc=@(Get-ChildItem -Path $pg -ErrorAction SilentlyContinue).Count; "
+                        "Write-Output '===ETA_ARTIFACT_PROGRESS==='; "
+                        f"Write-Output ('{{\"current\":' + $pgc + ',\"total\":{art_total},\"unit\":\"artifact\"}}'); "
+                        "Write-Output '===ETA_ARTIFACT_PROGRESS_END==='"
+                    )
+                elif art_total > 0 and task.get("progress_jsonl"):
+                    win_pj = deps.windows_path_for_task(task, str(task["progress_jsonl"]))
+                    parts.append(
+                        f"$pj={deps.ps_quote(win_pj)}; $pjc=0; "
+                        "if (Test-Path -LiteralPath $pj) { "
+                        "$pjc=@([IO.File]::ReadLines($pj) | Where-Object { $_.Trim().Length -gt 0 }).Count }; "
+                        "Write-Output '===ETA_ARTIFACT_PROGRESS==='; "
+                        f"Write-Output ('{{\"current\":' + $pjc + ',\"total\":{art_total},\"unit\":\"row\"}}'); "
+                        "Write-Output '===ETA_ARTIFACT_PROGRESS_END==='"
+                    )
+                if log_path:
+                    parts.append(
+                        deps.windows_tail_ps(
+                            deps.windows_path_for_task(task, log_path),
+                            max_bytes=4096,
+                        )
+                    )
             try:
                 rc, out, _ = deps.run_windows_ps(
                     node,
@@ -305,9 +407,29 @@ def eta_tail_outputs_by_node(by_node: dict, *, deps: EtaTailOutputDeps) -> dict:
                 pattern, limit, max_bytes = r"^(TRAIN SUBPROCESS:|Training complete! Total time:|PAIR .*COMPLETE:)", 40, 65536
             elif "kg_op" in task_text or "benchmark_sota.py" in task_text:
                 pattern, max_bytes = r"(\[kg-inner\]|\[sota\]|Iter |Iteration |Step |ETA |DONE|Results saved to:)", 65536
-            specs.append({"id": tid, "path": log_path, "bytes": max_bytes,
-                          "pattern": pattern, "limit": limit, "protocol": protocol_probe,
-                          "protocol_paths": _protocol_paths(task, node, deps.remote_path_for_node)})
+            spec = {
+                "id": tid,
+                "path": log_path or "",
+                "bytes": max_bytes,
+                "pattern": pattern,
+                "limit": limit,
+                "protocol": protocol_probe,
+                "protocol_paths": _protocol_paths(task, node, deps.remote_path_for_node),
+            }
+            pfile = str(task.get("progress_file") or (f"{log_path}.progress.json" if log_path else "") or "")
+            if pfile:
+                spec["progress_file"] = pfile
+            art_total = int(task.get("progress_total") or 0)
+            if art_total > 0:
+                pglob = _resolve_remote_task_path(task, node, task.get("progress_glob"), deps.remote_path_for_node)
+                pjsonl = _resolve_remote_task_path(task, node, task.get("progress_jsonl"), deps.remote_path_for_node)
+                if pglob:
+                    spec["progress_glob"] = pglob
+                    spec["progress_total"] = art_total
+                elif pjsonl:
+                    spec["progress_jsonl"] = pjsonl
+                    spec["progress_total"] = art_total
+            specs.append(spec)
         outputs = []
         batches, batch, batch_bytes = [], [], 0
         for spec in specs:

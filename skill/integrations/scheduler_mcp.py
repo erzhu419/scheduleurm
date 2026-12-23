@@ -79,6 +79,9 @@ def submit_task(
     test_peak_vram_mb: Optional[int] = None,
     test_peak_ram_mb: Optional[int] = None,
     test_cpu: Optional[int] = None,
+    progress_glob: Optional[str] = None,
+    progress_jsonl: Optional[str] = None,
+    progress_total: Optional[int] = None,
     extra_env: Optional[dict[str, str]] = None,
     priority: str = "normal",
     allow_cpu_training: bool = False,
@@ -115,6 +118,20 @@ def submit_task(
     with tqdm/progress output. The scheduler records its runtime projection before launch
     so ETA/walltime do not start from a blind guess. Pass test_peak_* values when the local
     preflight measured RAM/VRAM/CPU peaks.
+
+    Live outer-loop ETA (choose the lowest-friction option that tracks the TRUE outer loop):
+      1. Zero-code-edit artifact counting: if the job writes one file per outer unit (e.g.
+         per episode/shard/seed `DONE.json`) or appends one line per unit to a JSONL file,
+         pass `progress_glob` (e.g. `"out/**/DONE.json"`) OR `progress_jsonl` (e.g.
+         `"out/results.jsonl"`) together with `progress_total` (total outer units).
+      2. Universal side-channel file (best for new/edited scripts, Python or Bash): the
+         scheduler automatically injects `SCHEDULEURM_PROGRESS_FILE` into every task's env.
+         Write a single JSON object at the end of each outer-loop iteration — no `elapsed_seconds`
+         needed, immune to noisy stdout/inner tqdm/checkpoint resume:
+           `Path(os.environ["SCHEDULEURM_PROGRESS_FILE"]).write_text(json.dumps({"current": i, "total": N, "unit": "episode"}))`
+      3. Flushed stdout line: `SCHEDULEURM_PROGRESS {"current": i, "total": N, "unit": "step"}`
+         (any counter key like `step`/`epoch`/`episode`/`iter`/`done`/`shard` + `total` works;
+         do NOT rely on inner-loop tqdm bars, which reset per shard/epoch).
 
     Submit-time guards (refuse with explanatory error):
       - training cmd + vram_mb=0 → REFUSED unless allow_cpu_training=True AND
@@ -171,6 +188,9 @@ def submit_task(
     if test_peak_vram_mb is not None: args += ["--test-peak-vram-mb", str(test_peak_vram_mb)]
     if test_peak_ram_mb is not None:  args += ["--test-peak-ram-mb", str(test_peak_ram_mb)]
     if test_cpu is not None:          args += ["--test-cpu", str(test_cpu)]
+    if progress_glob:                 args += ["--progress-glob", progress_glob]
+    if progress_jsonl:                args += ["--progress-jsonl", progress_jsonl]
+    if progress_total is not None:    args += ["--progress-total", str(progress_total)]
     if extra_env:
         args += ["--env"] + [f"{k}={v}" for k, v in extra_env.items()]
     if allow_cpu_training:

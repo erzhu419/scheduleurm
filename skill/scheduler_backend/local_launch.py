@@ -43,6 +43,10 @@ def _launch_log_path(task: dict, deps: LocalLaunchDeps) -> str:
     return f"/tmp/sched_{task['id']}.log"
 
 
+def _launch_progress_file(log_path: str) -> str:
+    return f"{log_path}.progress.json"
+
+
 def _prepare_inner_command(task: dict, remote_cwd: str, deps: LocalLaunchDeps) -> tuple[str, Optional[str]]:
     node = task.get("node")
     inner = deps.apply_node_cmd_rewrites(node, task["cmd"])
@@ -135,7 +139,13 @@ def _claim_launch_resources(task: dict, node_state: Optional[dict], deps: LocalL
     return None, f"CLAIM_RACE: {'; '.join(conflicts) or 'claim conflict'}"
 
 
-def _env_prefix(task: dict, deps: LocalLaunchDeps, *, launch_token: str) -> str:
+def _env_prefix(
+    task: dict,
+    deps: LocalLaunchDeps,
+    *,
+    launch_token: str,
+    progress_file: Optional[str] = None,
+) -> str:
     gpu_idx = task.get("gpu_idx")
     if gpu_idx is None:
         prefix = 'export CUDA_VISIBLE_DEVICES=""; '
@@ -143,6 +153,8 @@ def _env_prefix(task: dict, deps: LocalLaunchDeps, *, launch_token: str) -> str:
         prefix = f"export CUDA_VISIBLE_DEVICES={gpu_idx}; "
     prefix += f"export SCHEDULEURM_TASK_ID={shlex.quote(task.get('id') or '')}; "
     prefix += f"export SCHEDULEURM_LAUNCH_TOKEN={shlex.quote(launch_token)}; "
+    if progress_file:
+        prefix += f"export SCHEDULEURM_PROGRESS_FILE={shlex.quote(progress_file)}; "
     for key, value in deps.safe_extra_env_items(deps.node_launch_extra_env(task)):
         prefix += f"export {key}={shlex.quote(value)}; "
     return prefix
@@ -262,7 +274,10 @@ def local_backend_launch(
         return False, message
 
     status_token, status_path = _runtime_exit_status(task)
-    env_prefix = _env_prefix(task, deps, launch_token=status_token)
+    progress_file = _launch_progress_file(log_path)
+    env_prefix = _env_prefix(
+        task, deps, launch_token=status_token, progress_file=progress_file,
+    )
     wrapped_inner = _completion_wrapper(inner, status_path, status_token)
     # run_on may replay this command through another SSH route after losing
     # its reply. Return the same acknowledgement instead of starting twice.
@@ -273,7 +288,7 @@ def local_backend_launch(
         f"exec 9>{receipt_lock}; flock -x 9; "
         f"if test -s {receipt_path}; then cat {receipt_path}; "
         "date '+REMOTE_NOW=%s.%N'; exit 0; fi; "
-        f"rm -f -- {shlex.quote(status_path)}; "
+        f"rm -f -- {shlex.quote(status_path)} {shlex.quote(progress_file)}; "
         "_scheduleurm_started_at=$(date +%s.%N); "
         f"cd {shlex.quote(remote_cwd)} && {env_prefix} "
         f"setsid bash -c {shlex.quote(wrapped_inner)} > {shlex.quote(log_path)} 2>&1 < /dev/null 9>&- & "
@@ -300,6 +315,7 @@ def local_backend_launch(
         else:
             task.pop("remote_pid_start_ticks", None)
         task["log_path"] = log_path
+        task["progress_file"] = progress_file
         task["status"] = "running"
         remote_started_at = _parse_launch_timestamp(out, "STARTED_AT")
         remote_now = _parse_launch_timestamp(out, "REMOTE_NOW")

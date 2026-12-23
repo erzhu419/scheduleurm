@@ -106,8 +106,8 @@ def test_mcwm_relative_output_is_resolved_under_remote_cwd():
 def test_mcwm_probe_uses_existing_node_workspace_mapping():
     paths = _protocol_paths(
         {"cmd": "python /home/user/mine_code/Thesis/mcwm_v5/run.py --out /home/user/mine_code/Thesis/runs/seed1"},
-        "node007", lambda node, path: path.replace("/home/user/mine_code", "/home/researcher/scheduleurm_work"))
-    assert "/home/researcher/scheduleurm_work/Thesis/runs/seed1/results/protocol.json" in paths
+        "node007", lambda node, path: path.replace("/home/user/mine_code", "/home/worker/scheduleurm_work"))
+    assert "/home/worker/scheduleurm_work/Thesis/runs/seed1/results/protocol.json" in paths
     assert all("/home/user/mine_code" not in path for path in paths)
 
 
@@ -437,3 +437,70 @@ def test_offline_protocol_reaches_parser_and_tui_without_project_adapter(tmp_pat
     assert tui._fmt_eta(task, {}) == '~25.2m live 39000/50000'
     task.update(eta_seconds=1800, eta_source='runtime_history_overrun')
     assert tui._fmt_eta(task, {}) == '? hist'
+
+
+def test_reader_emits_progress_file_and_preserves_scheduleurm_progress_past_noise(tmp_path):
+    from skill import eta_tracker
+
+    log = tmp_path / 'noisy.log'
+    pfile = tmp_path / 'noisy.log.progress.json'
+    pfile.write_text(json.dumps({'current': 5, 'total': 20, 'unit': 'shard'}))
+    log.write_text(
+        'SCHEDULEURM_PROGRESS {"step": 10, "total": 100}\n'
+        + ('verbose warning line\n' * 2000)
+    )
+    task = {'id': 't-pf', 'cmd': 'python run.py', 'progress_file': str(pfile)}
+
+    def run_on(node, cmd, **kwargs):
+        result = subprocess.run(cmd, shell=True, text=True, capture_output=True, check=True)
+        return result.returncode, result.stdout, result.stderr
+
+    output = eta_tail_outputs_by_node({'n1': [(task, str(log))]}, deps=_local_tail_deps(run_on))['n1']
+    assert '===ETA_PROGRESS_FILE===' in output
+    assert '"current": 5' in output
+    assert 'SCHEDULEURM_PROGRESS {"step": 10, "total": 100}' in output
+    obs = eta_tracker.parse_progress_observation(output)
+    assert obs['source'] == 'progress_file_window'
+    assert obs['current'] == 5
+    assert obs['total'] == 20
+
+
+def test_reader_counts_progress_glob_and_progress_jsonl(tmp_path):
+    from skill import eta_tracker
+
+    out_dir = tmp_path / 'out'
+    (out_dir / 's1').mkdir(parents=True)
+    (out_dir / 's2').mkdir(parents=True)
+    (out_dir / 's1/DONE.json').write_text('{}')
+    (out_dir / 's2/DONE.json').write_text('{}')
+    jsonl = tmp_path / 'metrics.jsonl'
+    jsonl.write_text('{"id": 1}\n\n{"id": 2}\n{"id": 3}\n')
+
+    def run_on(node, cmd, **kwargs):
+        result = subprocess.run(cmd, shell=True, text=True, capture_output=True, check=True)
+        return result.returncode, result.stdout, result.stderr
+
+    t_glob = {
+        'id': 't-glob',
+        'cwd': str(tmp_path),
+        'cmd': 'python run.py',
+        'progress_glob': 'out/**/DONE.json',
+        'progress_total': 10,
+    }
+    t_jsonl = {
+        'id': 't-jsonl',
+        'cwd': str(tmp_path),
+        'cmd': 'python run.py',
+        'progress_jsonl': 'metrics.jsonl',
+        'progress_total': 12,
+    }
+    output = eta_tail_outputs_by_node(
+        {'n1': [(t_glob, ''), (t_jsonl, '')]},
+        deps=_local_tail_deps(run_on),
+    )['n1']
+    chunks = output.split('===ETA_LOG_')
+    by_id = {c.split('===\n', 1)[0]: c.split('===\n', 1)[1] for c in chunks[1:]}
+    obs_glob = eta_tracker.parse_progress_observation(by_id['t-glob'])
+    obs_jsonl = eta_tracker.parse_progress_observation(by_id['t-jsonl'])
+    assert obs_glob['current'] == 2 and obs_glob['total'] == 10 and obs_glob['source'] == 'artifact_progress'
+    assert obs_jsonl['current'] == 3 and obs_jsonl['total'] == 12 and obs_jsonl['source'] == 'artifact_progress'

@@ -307,33 +307,61 @@ If you previously submitted a batch with `--require-node` and now realize they s
 
 ### Progress contract for new tasks
 
-Before submitting a new finite task, use an existing supported progress signal
-or add observational logging to its actual work loop. Do not change its budget,
-random state, optimizer, checkpoints, or output semantics to obtain an ETA.
-An ETA gap must not become a new dispatch refusal.
+Before submitting a new finite task, wire outer-loop progress using the
+lowest-friction mechanism below. Do NOT rely on inner-loop `tqdm` bars (which
+reset per shard/epoch and cannot see the outer loop), and do NOT change a
+script's budget, RNG state, optimizer, checkpoints, or output semantics to obtain
+an ETA. An ETA gap must not become a new dispatch refusal.
 
-The project-independent format is one flushed JSON line, emitted at loop start,
-every 30-60 seconds, at phase changes, and on completion:
+Choose in priority order:
 
-```python
-print("SCHEDULEURM_PROGRESS " + json.dumps({
-    "current": completed, "total": configured_total, "unit": "iteration",
-    "elapsed_seconds": time.monotonic() - loop_started,
-}), flush=True)
-```
+1. **Zero-code-edit artifact counting (preferred for existing scripts that write
+   one file or JSONL row per outer unit)**: pass `--progress-glob` (or
+   `--progress-jsonl`) together with `--progress-total N` on `submit` /
+   `submit_task`. Relative paths resolve against `--cwd`.
+   ```bash
+   --progress-glob "outputs/shards/**/DONE.json" --progress-total 64
+   # or
+   --progress-jsonl "outputs/eval_results.jsonl" --progress-total 200
+   ```
+2. **Universal side-channel progress file (`SCHEDULEURM_PROGRESS_FILE`, preferred
+   when writing or editing any Python/Bash entrypoint)**: the scheduler
+   automatically injects `SCHEDULEURM_PROGRESS_FILE` into every launched task's
+   environment across local, SSH, Slurm lease, and Windows backends. Overwrite it
+   in the **outermost** loop — immune to noisy logs, inner `tqdm`, startup/compile
+   warmup, and checkpoint resume; no `elapsed_seconds` required (the scheduler
+   tracks wall-clock deltas across polls):
+   ```python
+   # Python (outermost loop, 1 line — safe no-op outside scheduleurm)
+   if os.environ.get("SCHEDULEURM_PROGRESS_FILE"):
+       Path(os.environ["SCHEDULEURM_PROGRESS_FILE"]).write_text(
+           json.dumps({"current": completed, "total": configured_total, "unit": "episode"})
+       )
+   ```
+   ```bash
+   # Bash (outermost loop, 1 line)
+   [ -n "${SCHEDULEURM_PROGRESS_FILE:-}" ] && printf '{"current":%d,"total":%d,"unit":"shard"}\n' "$done" "$total" > "$SCHEDULEURM_PROGRESS_FILE"
+   ```
+3. **Flushed stdout contract (`SCHEDULEURM_PROGRESS`)**: one flushed JSON line in
+   the outermost loop (automatically preserved by the remote probe even if 16 KB+
+   of verbose logs follow it):
+   ```python
+   print("SCHEDULEURM_PROGRESS " + json.dumps({
+       "current": completed, "total": configured_total, "unit": "iteration",
+   }), flush=True)
+   ```
+   Any common counter key (`current`, `step`, `epoch`, `episode`, `iter`, `done`,
+   `completed`, `shard`, `case`, `sample`, `item`) paired with `"total"` (or
+   `"fraction"` / `"pct"`) is accepted, with or without `"elapsed_seconds"`.
 
-`current` and `total` must count the same work units. Read `configured_total`
-from the experiment's real configuration, not a scheduler guess. Recent timing
-deltas exclude restored checkpoint counts and one-time setup from the rate.
-Ordinary JSON/dict logs with `epoch/epochs`, `episode/episodes`,
-`step/total_steps`, or `iteration/max_iters` are also accepted; a matching
-command-line total can supply a missing total. Existing tqdm remains supported.
-The collector can also supply a missing total from the run directory's
-`results/protocol.json` or `protocol.json` (`--out`, `--output`, `--output-dir`,
-`--run-dir`), or `<entrypoint>_protocol.json` / `protocol.json` beside the script.
-Use matching budget fields such as `epochs`, `total_steps`, or `max_iters`.
-Saved per-run budgets precede shared defaults; explicit logged/command totals
-precede protocol defaults. Wrapper names and project versions need no new rule.
+`current` and `total` must count the same **outermost** work units. Read
+`configured_total` from the experiment's real configuration, not a scheduler
+guess. The scheduler's rolling time-series estimator automatically excludes
+restored checkpoint counts and one-time startup/compile pauses from the rate,
+and ignores resetting non-authoritative inner-loop counters. Ordinary JSON/dict
+logs with `epoch/epochs`, `episode/episodes`, `step/total_steps`, or
+`iteration/max_iters` and existing `tqdm` / `protocol.json` budgets remain
+supported as fallbacks.
 
 For a multi-phase job, also emit one-based `phase_index`, `phase_count`, and
 `phase`. Supply `remaining_phases_seconds` from measured phase timings when
@@ -348,53 +376,19 @@ can seed the first queued run's runtime history without a project-specific parse
 
 ### Pre-submit: use supported progress (Phase 3.0 ETA accuracy)
 
-Phase 3.0's load-balanced migration makes per-node load decisions based on `eta_seconds`
-of each in-flight task. The watcher computes `eta_seconds` by tailing the task's log;
-the most accurate signal is **tqdm's own pre-computed `remaining` field** (e.g.
-`[00:42<03:21, 12.34it/s]` — `03:21` is tqdm's smoothed-rate estimate of remaining time,
-which adapts to warmup vs steady-state better than any rate computation we can do
-externally).
-
-When user says "跑这个 ..." / "submit this", **before** issuing the `submit` call:
+Phase 3.0's load-balanced migration and `tui-top` display rely on `eta_seconds`
+of each in-flight task. When user says "跑这个 ..." / "submit this", **before**
+issuing the `submit` call:
 
 1. **Checkpoint contract first for training.** Training code must save enough state to resume at the exact epoch/iteration: model params, optimizer state, replay/buffer state when present, total step/epoch/iteration counters, RNG state when stochasticity matters, and a load path that starts the next loop at `saved_iter + 1` or equivalent. If the scheduler refuses with a checkpoint-contract error, do not bypass with `--allow-no-resume` for real experiments. Use Codex/Claude to edit the training code, add full-state save/load, then submit again. `--allow-no-resume` is only for short debug runs where restart-from-zero is explicitly acceptable.
-2. **Identify the training entry script** from the cmd (the `.py` file, after stripping
-   `python -u -m foo.bar` / `python script.py` / `conda run ... python ...` etc).
-3. **Read the script** and look at its top-level training/eval loops:
-   - `for ... in range(n_iters):` / `for epoch in range(n_epochs):` / `for step in range(...):`
-   - `while ... :` outer loop (if it's the main one)
-4. **Check if `tqdm` wraps the iterable**. Look for `from tqdm import tqdm` / `from tqdm.auto import tqdm` AND a wrap site like `for x in tqdm(loop, total=N):` or `pbar = tqdm(total=N)`.
-5. **If missing**, propose adding it via the Edit tool BEFORE running submit:
-   - Add `from tqdm import tqdm` (or `from tqdm.auto import tqdm` if mixed env) to imports
-   - Wrap the outermost training loop: `for i in tqdm(range(n_iters), desc="<task>"):` or
-     equivalent. Preserve any existing per-iteration logging (so RE-SAC's `Iter N | Reward
-     ...` print still happens, tqdm just adds the progress bar on top).
-   - One sentence diff explanation; user reviews + approves.
-6. **Skip auto-add** when:
-   - Script already emits the progress contract or supported structured JSON/dict progress above.
-   - Script already prints something parseable as `Iter N` AND has a `--max_iters N` flag
-     in cmd (parser's tier-2 fallback handles this)
-   - User explicitly says "no tqdm" / "I have my own progress" / etc.
-   - Multi-process / distributed training — auto-adding tqdm to ranks > 0 spams stdout.
-     Detect via `torch.distributed`, `mpi4py`, `accelerate.launch`, etc. Skip those.
-7. **Run/ingest the local preflight profile before submit.** The intended path is:
-   - The code is first run locally outside scheduleurm and writes tqdm/progress to a log.
-   - Pass that log to submit via `--test-log /path/to/local_test.log`.
-   - If you need scheduleurm to collect the profile directly, run `python ~/.claude/skills/scheduler/scheduler.py profile-local --cmd ... --cwd ... --signature ... --log-path ...`; this does not enqueue the job, it just records local peak RAM/VRAM/CPU and runtime history.
-   - If the local test also measured peaks, pass `--test-peak-vram-mb`, `--test-peak-ram-mb`, and `--test-cpu`.
-8. **After tqdm + local profile are in place**, proceed to `submit`. The watcher will pick up tqdm's
-   `[elapsed<remaining, rate]` output and use the `remaining` directly. Submit-time `--test-log`
-   gives the scheduler an ETA before the real experiment even launches.
-
-If no local test log exists, inspect runtime history and choose the closest prior run by code path,
-major flags, dataset/env, and loop length. If there is no defensible close match, treat ETA as
-unknown rather than inventing one.
-
-This is one-time per script — once tqdm is in, future submits are unchanged.
-
-If you're unsure whether a loop is THE training loop or a sub-loop, ask the user
-("which is the training loop you want me to wrap with tqdm?"). Don't guess and modify
-random for-loops; that's worse than no progress bar.
+2. **Check for zero-code-edit artifact counting first.** If the script writes one file per outer item (`DONE.json`, `case*.json`, shard outputs) or appends one line per item to a JSONL file, simply pass `--progress-glob` / `--progress-jsonl` + `--progress-total` on submit — no script edits needed.
+3. **Otherwise inspect the entrypoint's outermost loop** (`.py` or `.sh` wrapper):
+   - If it already emits `SCHEDULEURM_PROGRESS_FILE`, `SCHEDULEURM_PROGRESS {...}`, supported JSON/dict progress, or an outer-loop `tqdm`, skip edits.
+   - If it has NO outer-loop progress (or only an inner-loop `tqdm` / per-shard print), prefer adding the 1-line `SCHEDULEURM_PROGRESS_FILE` write at the **outermost** loop over adding `tqdm` (safe for multi-process/noisy logs and works in both Python and Bash).
+   - If you're unsure which loop is the true outermost loop, ask the user instead of instrumenting a sub-loop.
+4. **Run/ingest the local preflight profile before submit** when available:
+   - Pass a local preflight log via `--test-log /path/to/local_test.log`, or run `profile-local` with `--test-peak-vram-mb`, `--test-peak-ram-mb`, `--test-cpu`.
+   - If no local test log exists, rely on matching runtime history or treat ETA as unknown until 2 live outer-loop samples arrive.
 
 Example (RE-SAC b1):
 ```bash

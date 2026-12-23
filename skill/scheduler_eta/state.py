@@ -6,6 +6,10 @@ from __future__ import annotations
 LIVE_REMAINING_ETA_SOURCES = frozenset({
     "tqdm",
     "inline_eta",
+    "progress_file",
+    "progress_file_window",
+    "artifact_progress",
+    "observed_progress_window",
     "iter_time_window",
     "progress_window",
     "freqduet_shard",
@@ -28,6 +32,10 @@ LIVE_REMAINING_ETA_SOURCES = frozenset({
 LIVE_RUNTIME_PROJECTION_SOURCES = frozenset({
     "tqdm",
     "inline_eta",
+    "progress_file",
+    "progress_file_window",
+    "artifact_progress",
+    "observed_progress_window",
     "iter_time_window",
     "progress_window",
     "freqduet_shard",
@@ -46,6 +54,7 @@ LIVE_RUNTIME_PROJECTION_SOURCES = frozenset({
 ETA_AUDIT_FIELDS = (
     "eta_seconds", "eta_source", "eta_confidence", "eta_updated_at",
     "eta_detail", "eta_log_bytes", "eta_probe_error", "last_progress_line",
+    "eta_progress_samples", "eta_progress_resets",
 )
 
 RUNTIME_PROJECTION_FIELDS = (
@@ -96,9 +105,17 @@ def queued_has_stale_live_eta(task: dict) -> bool:
 
 def eta_confidence_for_source(source: str) -> str:
     base = eta_source_base(source)
-    if base in ("tqdm", "inline_eta", "local_test_tqdm"):
+    if base in (
+        "tqdm",
+        "inline_eta",
+        "local_test_tqdm",
+        "progress_file",
+        "progress_file_window",
+        "artifact_progress",
+    ):
         return "high"
     if base in (
+        "observed_progress_window",
         "iter_time_window",
         "progress_window",
         "freqduet_shard",
@@ -155,6 +172,9 @@ def format_task_eta(task: dict) -> str:
     eta = int(task.get("eta_seconds") or 0)
     if eta <= 0:
         return ""
+    base = eta_source_base(task.get("eta_source"))
+    if base in ("runtime_history_overrun", "duration_ewma_overrun"):
+        return "eta~overrun/hist"
     return f"eta~{fmt_eta_seconds(eta)}/{eta_source_tag(task.get('eta_source'))}"
 
 

@@ -383,6 +383,14 @@ def build_bulk_submit_task(
         "allow_remote_large_data": spec_bool(spec, "allow_remote_large_data", False),
         "test_log_path": spec.get("test_log") or None,
         "test_log_profile_loaded": False,
+        "progress_glob": str(spec.get("progress_glob") or "").strip() or None,
+        "progress_jsonl": str(spec.get("progress_jsonl") or "").strip() or None,
+        "progress_total": (
+            spec_int(spec, "progress_total", 0)
+            if spec_int(spec, "progress_total", 0) > 0
+            else None
+        ),
+        "progress_file": None,
         "env_spec": env_spec,
         "image": image,
         "node": None,

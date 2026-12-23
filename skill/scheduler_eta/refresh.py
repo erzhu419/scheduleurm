@@ -6,6 +6,7 @@ import re
 from dataclasses import dataclass
 from typing import Any, Callable, Optional
 
+from .progress_series import update_and_project_progress_series
 from .state import RUNTIME_PROJECTION_FIELDS
 
 
@@ -141,13 +142,14 @@ def _apply_log_eta(
 ) -> None:
     fallback_eta, fallback_overrun, runtime_total, elapsed, ewma = _history_eta(
         task, runtime_history, closest_index, deps)
+    now_ts = float(deps.now())
     task["eta_seconds"] = eta_tracker.compute_eta_seconds(
         tail_text,
         elapsed_s=elapsed,
         fallback_ewma_s=ewma,
         cmd=task.get("cmd"),
     )
-    task["eta_updated_at"] = int(deps.now())
+    task["eta_updated_at"] = int(now_ts)
     task["eta_log_bytes"] = len(tail_text.encode("utf-8", errors="replace"))
     task.pop("eta_probe_error", None)
 
@@ -160,10 +162,57 @@ def _apply_log_eta(
     if bapr_projection:
         projection = bapr_projection
         task["eta_seconds"] = int(bapr_projection.get("eta_s") or 0)
-    if projection is None and "SCHEDULEURM_PROGRESS " in tail_text:
+
+    # Layer 2: Maintain a scheduler-side rolling time-series across watcher
+    # polls. This gives accurate resume/startup-immune ETAs for progress files,
+    # artifact counters, and SCHEDULEURM_PROGRESS lines without elapsed_seconds,
+    # and detects resetting non-authoritative inner-loop counters.
+    obs = (
+        eta_tracker.parse_progress_observation(tail_text, cmd=task.get("cmd"))
+        if hasattr(eta_tracker, "parse_progress_observation")
+        else None
+    )
+    series_res = update_and_project_progress_series(
+        task, obs, now=now_ts, elapsed_s=elapsed,
+    ) if obs is not None else None
+    inner_loop_reset = bool(isinstance(series_res, dict) and series_res.get("inner_loop_reset"))
+    if inner_loop_reset:
+        # A non-authoritative regex counter reset (e.g. inner shard 21/21 -> 1/21).
+        # Drop any progress_rate/seconds_per_unit guess built on that inner loop.
+        if projection and projection.get("source") in ("progress_rate", "seconds_per_unit"):
+            projection = None
+            task["eta_seconds"] = fallback_eta if fallback_eta > 0 else 0
+    elif isinstance(series_res, dict):
+        # Prefer the scheduler time-series when:
+        # - no projection existed yet (e.g. SCHEDULEURM_PROGRESS without elapsed_seconds,
+        #   overwritten SCHEDULEURM_PROGRESS_FILE, or --progress-glob/jsonl), OR
+        # - the only log projection was naive cumulative progress_rate (which breaks
+        #   on checkpoint resume or heavy startup/compile overhead).
+        # Keep higher-resolution in-log structured_remaining / progress_window / tqdm
+        # projections when already present (note: authoritative channels already block
+        # tqdm inside eta_tracker.runtime_projection).
+        if (
+            projection is None
+            or projection.get("source") == "progress_rate"
+        ):
+            projection = series_res
+            task["eta_seconds"] = int(series_res.get("eta_s") or 0)
+
+    has_auth_channel = (
+        eta_tracker._has_authoritative_progress_channel(tail_text)
+        if hasattr(eta_tracker, "_has_authoritative_progress_channel")
+        else ("SCHEDULEURM_PROGRESS " in tail_text)
+    )
+    sampling_obs = None
+    if projection is None and has_auth_channel:
         for field in RUNTIME_PROJECTION_FIELDS:
             task.pop(field, None)
         task.pop("last_progress_line", None)
+        if obs is not None and obs.get("whole_job_ok") and int(obs.get("total") or 0) > 0:
+            task["runtime_current_unit"] = int(obs["current"])
+            task["runtime_total_units"] = int(obs["total"])
+            task["last_progress_line"] = f"{obs.get('unit', 'unit')}={obs['current']}/{obs['total']} (sampling rate)"
+            sampling_obs = obs
     deps.apply_runtime_projection(task, projection)
     if projection:
         if projection.get("progress_line"):
@@ -230,10 +279,35 @@ def _apply_log_eta(
             runtime_total,
             no_log_path=False,
         )
+        if inner_loop_reset:
+            task["eta_detail"] = (
+                "inner-loop progress reset detected; use SCHEDULEURM_PROGRESS_FILE "
+                "or --progress-glob/--progress-jsonl for outer-loop ETA"
+            )
+        elif sampling_obs is not None:
+            task["eta_detail"] = (
+                f"observed {sampling_obs.get('unit', 'unit')}="
+                f"{sampling_obs['current']}/{sampling_obs['total']}; "
+                "waiting for next increment to compute live rate (using history fallback)"
+            )
     else:
         task.pop("eta_source", None)
         task.pop("eta_confidence", None)
-        task["eta_detail"] = "no parseable progress marker and no runtime history fallback"
+        if inner_loop_reset:
+            task["eta_detail"] = (
+                "inner-loop progress reset detected; use SCHEDULEURM_PROGRESS_FILE "
+                "or --progress-glob/--progress-jsonl for outer-loop ETA"
+            )
+        elif sampling_obs is not None:
+            task["eta_detail"] = (
+                f"observed {sampling_obs.get('unit', 'unit')}="
+                f"{sampling_obs['current']}/{sampling_obs['total']}; "
+                "waiting for next increment to compute live rate"
+            )
+        else:
+            task["eta_detail"] = (
+                "no parseable progress marker and no runtime history fallback"
+            )
 
 
 def refresh_eta_from_logs(

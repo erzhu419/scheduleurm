@@ -346,3 +346,66 @@ def test_online_updates_use_event_budget_minus_warmup_not_offline_budget():
     assert projection['current'] == 3000
     assert projection['total_units'] == 20000
     assert projection['eta_s'] == 3400
+
+
+def test_same_row_total_and_fraction_work_for_step_and_other_counter_keys():
+    # Real-world format emitted without elapsed_seconds or unit-specific total key.
+    row = 'SCHEDULEURM_PROGRESS {"loss": 0.42, "step": 71, "total": 128, "dataset_cursor": 568}\n'
+    obs = tracker.parse_progress_observation(row)
+    assert obs is not None
+    assert obs["current"] == 71
+    assert obs["total"] == 128
+    assert obs["unit"] == "step"
+    assert obs["authoritative"] is True
+    assert obs["whole_job_ok"] is True
+
+    # With elapsed_seconds on 3 rows, structured_progress_projection computes windowed ETA directly.
+    timed = "\n".join(
+        'SCHEDULEURM_PROGRESS ' + json.dumps({"step": s, "total": 128, "elapsed_seconds": s * 10})
+        for s in (70, 71, 72)
+    )
+    proj = tracker.runtime_projection(timed, elapsed_s=750)
+    assert proj is not None
+    assert proj["source"] == "progress_window"
+    assert proj["current"] == 72
+    assert proj["total_units"] == 128
+    assert proj["eta_s"] == (128 - 72) * 10
+
+    # Fraction / pct keys also normalize into integer progress observations (basis points).
+    frac_obs = tracker.parse_progress_observation('SCHEDULEURM_PROGRESS {"fraction": 0.25}\n')
+    assert frac_obs["current"] == 2500
+    assert frac_obs["total"] == 10000
+    pct_obs = tracker.parse_progress_observation('SCHEDULEURM_PROGRESS {"pct": 40}\n')
+    assert pct_obs["current"] == 4000
+    assert pct_obs["total"] == 10000
+
+
+def test_progress_file_and_artifact_blocks_override_inner_tqdm():
+    inner_bar = '50/100 [00:10<00:12, 4.00it/s]\n'
+    pf_tail = (
+        '===ETA_PROGRESS_FILE===\n'
+        '{"current": 3, "total": 10, "unit": "shard", "remaining_seconds": 420}\n'
+        '===ETA_PROGRESS_FILE_END===\n'
+        + inner_bar
+    )
+    proj = tracker.runtime_projection(pf_tail, elapsed_s=200)
+    assert proj is not None
+    assert proj["eta_s"] == 420
+    assert proj["current"] == 3
+    assert proj["total_units"] == 10
+    assert tracker.compute_eta_seconds(pf_tail, elapsed_s=200) == 420
+
+    # Without remaining_seconds, authoritative artifact/progress-file blocks still block inner tqdm
+    # so the L2 rolling time-series owns ETA instead of inner-loop tqdm.
+    art_tail = (
+        '===ETA_ARTIFACT_PROGRESS===\n'
+        '{"current": 4, "total": 20, "unit": "artifact"}\n'
+        '===ETA_ARTIFACT_PROGRESS_END===\n'
+        + inner_bar
+    )
+    assert tracker.runtime_projection(art_tail, elapsed_s=200) is None
+    obs = tracker.parse_progress_observation(art_tail)
+    assert obs["source"] == "artifact_progress"
+    assert obs["authoritative"] is True
+    assert obs["current"] == 4
+    assert obs["total"] == 20

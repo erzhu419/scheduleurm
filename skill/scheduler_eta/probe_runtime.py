@@ -26,10 +26,18 @@ def build_eta_probe_runtime_exports(namespace: dict[str, Any]) -> dict[str, Any]
             if task.get("status") != "running":
                 continue
             log_path = task.get("log_path")
-            if not log_path or not task.get("node"):
+            has_progress_source = bool(
+                log_path
+                or task.get("progress_file")
+                or (
+                    int(task.get("progress_total") or 0) > 0
+                    and (task.get("progress_glob") or task.get("progress_jsonl"))
+                )
+            )
+            if not has_progress_source or not task.get("node"):
                 pure_ewma.append(task)
                 continue
-            by_node.setdefault(task["node"], []).append((task, log_path))
+            by_node.setdefault(task["node"], []).append((task, log_path or ""))
         return by_node, pure_ewma
 
     def _eta_tail_output_deps():

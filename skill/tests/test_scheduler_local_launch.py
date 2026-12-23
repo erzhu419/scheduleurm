@@ -129,6 +129,7 @@ def test_happy_path_sets_runtime_fields_and_builds_launch_command(tmp_path: Path
     assert task["exit_status_path"].startswith("/tmp/scheduleurm_exit_t1_")
     assert task["exit_status_path"].endswith(".status")
     assert task["log_path"] == "/tmp/sched_t1.log"
+    assert task["progress_file"] == "/tmp/sched_t1.log.progress.json"
     assert task["started_at"] == 123.0
     assert task["peak_vram_mb"] == 0
     assert task["current_ram_mb"] == 0
@@ -136,6 +137,7 @@ def test_happy_path_sets_runtime_fields_and_builds_launch_command(tmp_path: Path
     assert "export CUDA_VISIBLE_DEVICES=0;" in launch_cmd
     assert "export SCHEDULEURM_TASK_ID=t1;" in launch_cmd
     assert f"export SCHEDULEURM_LAUNCH_TOKEN={task['exit_status_token']};" in launch_cmd
+    assert "export SCHEDULEURM_PROGRESS_FILE=/tmp/sched_t1.log.progress.json;" in launch_cmd
     assert "export FOO=bar;" in launch_cmd
     assert "export CUDA_VISIBLE_DEVICES=bad;" not in launch_cmd
     assert "python -u rewritten.py" in launch_cmd

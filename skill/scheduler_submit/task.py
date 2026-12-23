@@ -241,6 +241,14 @@ def _build_task_record(
         "allow_remote_large_data": bool(getattr(args, "allow_remote_large_data", False)),
         "test_log_path": os.path.expanduser(getattr(args, "test_log", "") or "") or None,
         "test_log_profile_loaded": False,
+        "progress_glob": str(getattr(args, "progress_glob", None) or "").strip() or None,
+        "progress_jsonl": str(getattr(args, "progress_jsonl", None) or "").strip() or None,
+        "progress_total": (
+            _int_arg(args, "progress_total")
+            if (_int_arg(args, "progress_total") or 0) > 0
+            else None
+        ),
+        "progress_file": None,
         "env_spec": getattr(args, "env_spec", None) or "none",
         "image": getattr(args, "image", None) or "",
         "node": None,

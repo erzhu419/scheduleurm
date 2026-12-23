@@ -77,6 +77,9 @@ def test_single_submit_preserves_v2_eta_metadata_and_submitted_environment():
         resume_flag="",
         result_dir=None,
         local_result_dir=None,
+        progress_glob="out/**/DONE.json",
+        progress_jsonl=None,
+        progress_total=64,
         env=["FROM_ENV=present", "OVERRIDE=new"],
         extra_env={"FROM_RECORD": "present", "OVERRIDE": "old"},
         allow_duplicate=False,
@@ -134,6 +137,9 @@ def test_single_submit_preserves_v2_eta_metadata_and_submitted_environment():
     assert result.task["skip_resume_scan"] is False
     assert result.task["protect_from_auto_eviction"] is True
     assert result.task["no_auto_requeue"] is True
+    assert result.task["progress_glob"] == "out/**/DONE.json"
+    assert result.task["progress_jsonl"] is None
+    assert result.task["progress_total"] == 64
     assert seed_calls == [{"tasks": [result.task]}]
 
     managed = build_submit_task_for_state(

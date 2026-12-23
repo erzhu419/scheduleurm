@@ -299,6 +299,7 @@ def requeue_after_crash(parent: dict, state: dict, *, deps: CrashRequeueDeps):
             "gpu_idx": None,
             "remote_pids": [],
             "log_path": None,
+            "progress_file": None,
             "started_at": None,
             "finished_at": None,
             "peak_vram_mb": 0,

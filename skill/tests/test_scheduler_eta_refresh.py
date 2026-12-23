@@ -339,3 +339,157 @@ def test_probed_task_ids_filter_skips_unprobed_tasks():
 
     assert probed["eta_seconds"] == 200
     assert "eta_seconds" not in skipped
+
+
+def test_progress_series_tracks_structured_progress_without_elapsed_seconds():
+    from skill import eta_tracker
+
+    task = _task("t-step", log_path="/tmp/step.log", elapsed=1200)
+    state = {"tasks": [task]}
+
+    # Poll 1: single SCHEDULEURM_PROGRESS without elapsed_seconds records baseline and displays progress.
+    out1 = '===ETA_LOG_t-step===\nSCHEDULEURM_PROGRESS {"loss": 0.3, "step": 71, "total": 128}\n'
+    refresh_eta_from_logs(
+        state,
+        tail_outputs={"n1": out1},
+        deps=_deps(by_node={"n1": [(task, "/tmp/step.log")]}, now=1000.0, eta_tracker=eta_tracker),
+    )
+    assert task["runtime_current_unit"] == 71
+    assert task["runtime_total_units"] == 128
+    assert len(task["eta_progress_samples"]) == 1
+
+    # Poll 2: 60s later, step moved to 75 -> 15s/step -> (128 - 75) * 15 = 795s.
+    task["elapsed"] = 1260
+    out2 = '===ETA_LOG_t-step===\nSCHEDULEURM_PROGRESS {"loss": 0.2, "step": 75, "total": 128}\n'
+    refresh_eta_from_logs(
+        state,
+        tail_outputs={"n1": out2},
+        deps=_deps(by_node={"n1": [(task, "/tmp/step.log")]}, now=1060.0, eta_tracker=eta_tracker),
+    )
+    assert task["eta_source"] == "observed_progress_window"
+    assert task["eta_seconds"] == 795
+    assert task["runtime_current_unit"] == 75
+    assert task["runtime_total_units"] == 128
+
+
+def test_progress_series_trims_startup_outlier_and_ignores_resume_base():
+    from skill import eta_tracker
+
+    # Job resumed from checkpoint at step 60/100; first interval took 200s (compile),
+    # then steady-state is 10s/step.
+    task = _task("t-resumed", log_path="/tmp/r.log", elapsed=50)
+    state = {"tasks": [task]}
+    polls = [
+        (1000.0, 50, 60),
+        (1200.0, 250, 61),   # 200s compile/startup outlier
+        (1220.0, 270, 63),   # 10s/step
+        (1240.0, 290, 65),   # 10s/step
+    ]
+    for now_ts, elapsed, step in polls:
+        task["elapsed"] = elapsed
+        out = f'===ETA_LOG_t-resumed===\nstep {step}/100\n'
+        refresh_eta_from_logs(
+            state,
+            tail_outputs={"n1": out},
+            deps=_deps(by_node={"n1": [(task, "/tmp/r.log")]}, now=now_ts, eta_tracker=eta_tracker),
+        )
+    # Outlier trimmed: rate uses (61->65 in 40s = 10s/step), NOT 65/290s or 240s/5.
+    assert task["eta_source"] == "observed_progress_window"
+    assert task["eta_seconds"] == 350
+
+    # Mid-step attach outlier (artificially short first interval 5s, steady-state 100s/step)
+    # is also trimmed once steady-state intervals exist.
+    mid = _task("t-mid", log_path="/tmp/m.log", elapsed=5000)
+    mid_state = {"tasks": [mid]}
+    for now_ts, elapsed, step in (
+        (2000.0, 5000, 72),
+        (2005.0, 5005, 73),   # 5s artificially short mid-step attach
+        (2105.0, 5105, 74),   # 100s/step
+        (2205.0, 5205, 75),   # 100s/step
+    ):
+        mid["elapsed"] = elapsed
+        out = f'===ETA_LOG_t-mid===\nSCHEDULEURM_PROGRESS {{"step": {step}, "total": 100}}\n'
+        refresh_eta_from_logs(
+            mid_state,
+            tail_outputs={"n1": out},
+            deps=_deps(by_node={"n1": [(mid, "/tmp/m.log")]}, now=now_ts, eta_tracker=eta_tracker),
+        )
+    assert mid["eta_source"] == "observed_progress_window"
+    assert mid["eta_seconds"] == 2500
+
+
+def test_progress_file_and_artifact_blocks_produce_live_eta_over_inner_tqdm():
+    from skill import eta_tracker
+
+    task = _task("t-pf", log_path="/tmp/pf.log", elapsed=60)
+    state = {"tasks": [task]}
+    inner_tqdm = "90/100 [00:09<00:01, 10.0it/s]\n"
+    out1 = (
+        "===ETA_LOG_t-pf===\n"
+        "===ETA_PROGRESS_FILE===\n"
+        '{"current": 2, "total": 10, "unit": "episode"}\n'
+        "===ETA_PROGRESS_FILE_END===\n"
+        + inner_tqdm
+    )
+    refresh_eta_from_logs(
+        state,
+        tail_outputs={"n1": out1},
+        deps=_deps(by_node={"n1": [(task, "/tmp/pf.log")]}, now=2000.0, eta_tracker=eta_tracker),
+    )
+    assert task["runtime_current_unit"] == 2
+    assert task["runtime_total_units"] == 10
+    assert task.get("eta_source") != "tqdm"
+
+    task["elapsed"] = 180
+    out2 = (
+        "===ETA_LOG_t-pf===\n"
+        "===ETA_PROGRESS_FILE===\n"
+        '{"current": 4, "total": 10, "unit": "episode"}\n'
+        "===ETA_PROGRESS_FILE_END===\n"
+        + inner_tqdm
+    )
+    refresh_eta_from_logs(
+        state,
+        tail_outputs={"n1": out2},
+        deps=_deps(by_node={"n1": [(task, "/tmp/pf.log")]}, now=2120.0, eta_tracker=eta_tracker),
+    )
+    assert task["eta_source"] == "progress_file_window"
+    assert task["eta_seconds"] == 360
+
+    # Artifact counting from 0 -> 2 over 100s yields 400s remaining for 10 total.
+    art_task = _task("t-art", log_path="", elapsed=10)
+    art_state = {"tasks": [art_task]}
+    a1 = '===ETA_LOG_t-art===\n===ETA_ARTIFACT_PROGRESS===\n{"current": 0, "total": 10, "unit": "artifact"}\n===ETA_ARTIFACT_PROGRESS_END===\n'
+    a2 = '===ETA_LOG_t-art===\n===ETA_ARTIFACT_PROGRESS===\n{"current": 2, "total": 10, "unit": "artifact"}\n===ETA_ARTIFACT_PROGRESS_END===\n'
+    refresh_eta_from_logs(
+        art_state,
+        tail_outputs={"n1": a1},
+        deps=_deps(by_node={"n1": [(art_task, "")]}, now=3000.0, eta_tracker=eta_tracker),
+    )
+    art_task["elapsed"] = 110
+    refresh_eta_from_logs(
+        art_state,
+        tail_outputs={"n1": a2},
+        deps=_deps(by_node={"n1": [(art_task, "")]}, now=3100.0, eta_tracker=eta_tracker),
+    )
+    assert art_task["eta_source"] == "artifact_progress"
+    assert art_task["eta_seconds"] == 400
+
+
+def test_inner_loop_counter_reset_disables_naive_progress_rate():
+    from skill import eta_tracker
+
+    task = _task("t-inner", log_path="/tmp/in.log", elapsed=300)
+    state = {"tasks": [task]}
+    for now_ts, elapsed, cur in ((1000.0, 300, 15), (1060.0, 360, 20), (1120.0, 420, 2)):
+        task["elapsed"] = elapsed
+        out = f"===ETA_LOG_t-inner===\n( {cur}/21 done )\n"
+        refresh_eta_from_logs(
+            state,
+            tail_outputs={"n1": out},
+            deps=_deps(by_node={"n1": [(task, "/tmp/in.log")]}, now=now_ts, eta_tracker=eta_tracker),
+        )
+    assert task["eta_progress_resets"] == 1
+    assert task["eta_seconds"] == 0
+    assert "inner-loop progress reset detected" in task["eta_detail"]
+    assert "eta_source" not in task

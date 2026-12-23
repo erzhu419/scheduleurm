@@ -65,6 +65,7 @@ def windows_backend_launch(
 
     cwd = (task.get("cwd") or "") if is_local else deps.windows_path_for_node(node, task.get("cwd") or "")
     log_path = deps.log_path(task)
+    progress_file = f"{log_path}.progress.json"
     py = node_info.get("windows_python") or "python"
     ps_cwd_check = f"if (Test-Path -LiteralPath {deps.ps_quote(cwd)}) {{ 'OK' }} else {{ 'MISSING' }}"
     try:
@@ -78,7 +79,11 @@ def windows_backend_launch(
         return False, f"cwd missing on {node}: {cwd}"
 
     cpu_plan = deps.apply_cpu_parallel_plan_to_task(task, node_state)
-    env = {"CUDA_VISIBLE_DEVICES": "", "SCHEDULEURM_TASK_ID": task.get("id") or ""}
+    env = {
+        "CUDA_VISIBLE_DEVICES": "",
+        "SCHEDULEURM_TASK_ID": task.get("id") or "",
+        "SCHEDULEURM_PROGRESS_FILE": progress_file,
+    }
     env.update({
         "OMP_NUM_THREADS": "1",
         "MKL_NUM_THREADS": "1",
@@ -146,6 +151,10 @@ def windows_backend_launch(
         try:
             Path(payload_path).parent.mkdir(parents=True, exist_ok=True)
             Path(payload_path).write_text(payload_b64, encoding="ascii")
+            try:
+                Path(progress_file).unlink(missing_ok=True)
+            except OSError:
+                pass
             result = subprocess.run(
                 [py, detacher, py, launcher, payload_path, boot_out_path, boot_err_path, pid_path, "--local"],
                 capture_output=True, encoding="utf-8", errors="replace", timeout=20,
@@ -157,6 +166,7 @@ def windows_backend_launch(
             task["remote_pids"] = [int(match.group(1))]
             task["process_group"] = int(match.group(1))
             task["log_path"] = log_path
+            task["progress_file"] = progress_file
             task["bootstrap_stdout_path"] = boot_out_path
             task["bootstrap_stderr_path"] = boot_err_path
             task["wrapper_pid_path"] = pid_path
@@ -205,12 +215,13 @@ $launcher={deps.ps_quote(launcher)}
 $detacher={deps.ps_quote(detacher)}
 $payloadPath={deps.ps_quote(payload_path)}
 $logPath={deps.ps_quote(log_path)}
+$progressFile={deps.ps_quote(progress_file)}
 $pidPath={deps.ps_quote(pid_path)}
 $bootOut={deps.ps_quote(boot_out_path)}
 $bootErr={deps.ps_quote(boot_err_path)}
 [IO.Directory]::CreateDirectory((Split-Path -Parent $logPath)) | Out-Null
 [IO.Directory]::CreateDirectory((Split-Path -Parent $pidPath)) | Out-Null
-Remove-Item -LiteralPath $bootOut,$bootErr -Force -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath $bootOut,$bootErr,$progressFile -Force -ErrorAction SilentlyContinue
 Remove-Item -LiteralPath $pidPath -Force -ErrorAction SilentlyContinue
 $detOut = & $py $detacher $py $launcher $payloadPath $bootOut $bootErr $pidPath
 if ($LASTEXITCODE -ne 0) {{
@@ -274,6 +285,7 @@ if (Test-Path -LiteralPath $p) {{ [IO.File]::ReadAllText($p).Trim() }}
         task["remote_pids"] = [pid]
         task["process_group"] = pid
         task["log_path"] = log_path
+        task["progress_file"] = progress_file
         task["bootstrap_stdout_path"] = boot_out_path
         task["bootstrap_stderr_path"] = boot_err_path
         task.pop("local_ssh_pid", None)

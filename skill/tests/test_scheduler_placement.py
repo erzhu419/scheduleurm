@@ -597,3 +597,54 @@ def test_pure_cpu_preferred_gpu_full_falls_back_to_cpu_node_before_other_gpu(sch
     monkeypatch.setattr(sch, "NODES", {**_cpu_configs([cpu_node]), **_gpu_configs([full_gpu, idle_gpu])})
 
     assert sch.pick_placement(_cpu_task(preferred_node="gpu_a"), nodes) == ("node001", None)
+
+
+def test_slurm_lease_cpu_wave_water_fills_smoothly_without_chunk_clumping(sch, monkeypatch):
+    def _lease_cpu_node(name, free_cpu):
+        return _cpu_node(
+            name, 96, free_cpu=free_cpu, observed_free_cpu=free_cpu, cpu_hard_free=free_cpu,
+            slurm_lease_active=True, slurm_lease_pool="hpc", slurm_qos="normal",
+            slurm_cpus_per_slot=1, slurm_lease_max_cpus=96, slurm_lease_chunk_cpus=8,
+            slurm_lease_expandable_slots=free_cpu, slurm_lease_free_by_job=[],
+            slurm_user_jobs=0, slurm_max_jobs=0, slurm_qos_remaining_cpus=None,
+            loadavg=float(96 - free_cpu),
+        )
+
+    nodes = [_lease_cpu_node("node004", 66), _lease_cpu_node("node005", 66)]
+    monkeypatch.setattr(sch, "NODES", _cpu_configs(nodes))
+    monkeypatch.setattr(sch, "_candidate_runtime_seconds", lambda *args: 0)
+
+    order = []
+    for _ in range(12):
+        task = _cpu_task(cpu_cores=4)
+        task["node"], task["gpu_idx"] = sch.pick_placement(task, nodes)
+        order.append(task["node"])
+        sch._debit_node_resources_for_launch(nodes, task)
+
+    for i in range(0, len(order), 2):
+        assert set(order[i:i + 2]) == {"node004", "node005"}, order
+
+
+def test_slurm_lease_load_balance_prefers_total_free_cpu_across_multiple_warm_leases(sch, monkeypatch):
+    node004 = _cpu_node(
+        "node004", 96, free_cpu=56, observed_free_cpu=56, cpu_hard_free=56,
+        slurm_lease_active=True, slurm_lease_pool="hpc", slurm_qos="normal",
+        slurm_cpus_per_slot=1, slurm_lease_max_cpus=96, slurm_lease_chunk_cpus=8,
+        slurm_lease_expandable_slots=48, slurm_lease_free_by_job=[8],
+        slurm_user_jobs=1, slurm_max_jobs=0, slurm_qos_remaining_cpus=None,
+        loadavg=40.0,
+    )
+    node005 = _cpu_node(
+        "node005", 96, free_cpu=84, observed_free_cpu=84, cpu_hard_free=84,
+        slurm_lease_active=True, slurm_lease_pool="hpc", slurm_qos="normal",
+        slurm_cpus_per_slot=1, slurm_lease_max_cpus=96, slurm_lease_chunk_cpus=8,
+        slurm_lease_expandable_slots=24, slurm_lease_free_by_job=[20, 20, 20],
+        slurm_user_jobs=3, slurm_max_jobs=0, slurm_qos_remaining_cpus=None,
+        loadavg=12.0,
+    )
+    nodes = [node004, node005]
+    monkeypatch.setattr(sch, "NODES", _cpu_configs(nodes))
+    monkeypatch.setattr(sch, "_candidate_runtime_seconds", lambda *args: 0)
+
+    assert sch.pick_placement(_cpu_task(cpu_cores=4), nodes) == ("node005", None)
+    assert sch.pick_placement(_cpu_task(cpu_cores=32), nodes) == ("node004", None)

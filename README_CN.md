@@ -50,7 +50,7 @@ GPU 在 dispatch 时通过 `nvidia-smi --query-gpu=memory.used,memory.total,util
 
 依赖：Python 3.10+，每个 GPU 节点上有 `nvidia-smi`，远程节点免密 SSH，可选 `systemd --user` 跑 watcher 守护。
 
-### Package / Release（`v0.4.2`）
+### Package / Release（`v0.4.3`）
 
 #### Linux / WSL（Python 3.10+）
 
@@ -59,7 +59,7 @@ GPU 在 dispatch 时通过 `nvidia-smi --query-gpu=memory.used,memory.total,util
 ```bash
 python3 -m venv ~/.venvs/scheduleurm
 ~/.venvs/scheduleurm/bin/python -m pip install \
-  'scheduleurm[mcp,tui] @ https://github.com/erzhu419/scheduleurm/releases/download/v0.4.2/scheduleurm-0.4.2-py3-none-any.whl'
+  'scheduleurm[mcp,tui] @ https://github.com/erzhu419/scheduleurm/releases/download/v0.4.3/scheduleurm-0.4.3-py3-none-any.whl'
 ~/.venvs/scheduleurm/bin/scheduleurm --version
 ```
 
@@ -67,7 +67,7 @@ python3 -m venv ~/.venvs/scheduleurm
 
 ```bash
 ~/.venvs/scheduleurm/bin/python -m pip install --upgrade \
-  'scheduleurm[mcp,tui] @ https://github.com/erzhu419/scheduleurm/releases/download/v0.4.2/scheduleurm-0.4.2-py3-none-any.whl'
+  'scheduleurm[mcp,tui] @ https://github.com/erzhu419/scheduleurm/releases/download/v0.4.3/scheduleurm-0.4.3-py3-none-any.whl'
 ~/.venvs/scheduleurm/bin/scheduleurm --version
 # 重启 watcher 加载新版代码：
 systemctl --user restart scheduler   # 或重启你手动运行的 scheduleurm watch
@@ -82,7 +82,7 @@ systemctl --user restart scheduler   # 或重启你手动运行的 scheduleurm w
 #### Windows 10/11 x64（便携压缩包：支持全新安装与原地升级）
 
 1. 在 [Releases](https://github.com/erzhu419/scheduleurm/releases) 下载
-   `Scheduleurm-0.4.2-Windows-x64.zip`，并**完整解压**（不要直接在系统压缩包预览窗口里双击运行）。
+   `Scheduleurm-0.4.3-Windows-x64.zip`，并**完整解压**（不要直接在系统压缩包预览窗口里双击运行）。
 2. **若从旧版（如 `0.1.0-win.4` 或 `0.2.0`）升级**：先关闭正在运行的 `start-watcher.cmd`、
    `open-tui.cmd` 以及已连接该目录的 Codex / MCP 进程。
 3. 双击 `install.cmd`（或 PowerShell 运行 `.\install.cmd -InstallDir "D:\Apps\Scheduleurm"`），

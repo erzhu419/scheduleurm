@@ -278,7 +278,17 @@ def pick_placement(task, nodes, runtime: PlacementRuntime, extra_allowed_nodes=N
                 return []
         ok, _why = runtime.node_resources_ok(task, n, node_info)
         if not ok: return []
-        score_free_cpu = runtime.node_schedulable_cpu_free(task, n, node_info)[0]
+        cpu_free_info = runtime.node_schedulable_cpu_free(task, n, node_info)
+        # On Slurm lease nodes, cpu_free_info[0] is the single-job lease_fit
+        # window (which drops in 8/16/24-core allocation chunks and shrinks
+        # when free slots are split across warm leases). Admission already
+        # verified single-lease fit in node_resources_ok; score load balance
+        # against the node's total free physical cores (cpu_free_info[2]).
+        score_free_cpu = (
+            cpu_free_info[2]
+            if len(cpu_free_info) >= 3 and cpu_free_info[1] == "slurm_lease"
+            else cpu_free_info[0]
+        )
         total_cpu = max(1, int(node_info.get("cpu_cores") or n.get("total_cpu") or 1))
         # Include earlier launch intents and staging reservations in this batch,
         # without counting live usage and declared slots twice.

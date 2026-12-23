@@ -296,6 +296,8 @@ for item in json.loads(base64.b64decode(sys.argv[1])):
                 tail = handle.read(item['bytes'])
                 context = deque(maxlen=item['limit'])
                 progress_lines = deque(maxlen=40)
+                first_progress_line = b''
+                first_progress_start = -1
                 saved = deque(maxlen=100)
                 if size:
                     pattern = re.compile(item['pattern'].encode()) if item['pattern'] else None
@@ -306,10 +308,17 @@ for item in json.loads(base64.b64decode(sys.argv[1])):
                         pos += len(line)
                         if pattern and pattern.search(line):
                             context.append(line)
-                        if line_start < tail_start and b'SCHEDULEURM_PROGRESS ' in line:
-                            progress_lines.append(line)
+                        if b'SCHEDULEURM_PROGRESS ' in line:
+                            if not first_progress_line:
+                                first_progress_line = line
+                                first_progress_start = line_start
+                            if line_start < tail_start:
+                                progress_lines.append(line)
                         if b'Results saved to:' in line:
                             saved.append(line)
+                if (first_progress_line and first_progress_start < tail_start
+                        and (not progress_lines or progress_lines[0] != first_progress_line)):
+                    progress_lines.appendleft(first_progress_line)
         except OSError:
             if not (protocol or progress_file_block or artifact_block):
                 continue

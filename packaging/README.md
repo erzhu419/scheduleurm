@@ -11,7 +11,7 @@ queue and algorithms.
 ```bash
 python3 -m venv ~/.venvs/scheduleurm
 ~/.venvs/scheduleurm/bin/python -m pip install \
-  'scheduleurm[mcp,tui] @ https://github.com/erzhu419/scheduleurm/releases/download/v0.4.4/scheduleurm-0.4.4-py3-none-any.whl'
+  'scheduleurm[mcp,tui] @ https://github.com/erzhu419/scheduleurm/releases/download/v0.4.5/scheduleurm-0.4.5-py3-none-any.whl'
 ~/.venvs/scheduleurm/bin/scheduleurm --help
 ```
 
@@ -19,7 +19,7 @@ Omit `[mcp,tui]` for the standard-library-only CLI.
 
 ### Windows 10/11 x64 (Portable Bundle)
 
-Download `Scheduleurm-0.4.4-Windows-x64.zip` from
+Download `Scheduleurm-0.4.5-Windows-x64.zip` from
 [GitHub Releases](https://github.com/erzhu419/scheduleurm/releases), extract the
 entire archive, and run `install.cmd`. It bundles an isolated Python runtime
 with `textual`, `mcp`, and `pywin32`, installs to `%LOCALAPPDATA%\Scheduleurm`

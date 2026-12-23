@@ -10,6 +10,7 @@ LIVE_REMAINING_ETA_SOURCES = frozenset({
     "progress_file_window",
     "artifact_progress",
     "observed_progress_window",
+    "observed_progress_bootstrap",
     "iter_time_window",
     "progress_window",
     "freqduet_shard",
@@ -36,6 +37,7 @@ LIVE_RUNTIME_PROJECTION_SOURCES = frozenset({
     "progress_file_window",
     "artifact_progress",
     "observed_progress_window",
+    "observed_progress_bootstrap",
     "iter_time_window",
     "progress_window",
     "freqduet_shard",
@@ -116,6 +118,7 @@ def eta_confidence_for_source(source: str) -> str:
         return "high"
     if base in (
         "observed_progress_window",
+        "observed_progress_bootstrap",
         "iter_time_window",
         "progress_window",
         "freqduet_shard",

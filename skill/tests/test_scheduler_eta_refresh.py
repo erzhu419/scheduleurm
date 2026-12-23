@@ -493,3 +493,52 @@ def test_inner_loop_counter_reset_disables_naive_progress_rate():
     assert task["eta_seconds"] == 0
     assert "inner-loop progress reset detected" in task["eta_detail"]
     assert "eta_source" not in task
+
+
+def test_slow_step_zero_wait_bootstrap_upgrades_to_window_on_second_sample():
+    from skill import eta_tracker, tui
+
+    # Fresh run starting from step=1 -> step=32 over 64000s (2000s/step), no resume_from.
+    task = _task("t-slow", log_path="/tmp/slow.log", elapsed=64000)
+    state = {"tasks": [task]}
+    out1 = (
+        '===ETA_LOG_t-slow===\n'
+        'SCHEDULEURM_PROGRESS {"step": 1, "total": 128}\n'
+        'SCHEDULEURM_PROGRESS {"step": 32, "total": 128}\n'
+    )
+    refresh_eta_from_logs(
+        state,
+        tail_outputs={"n1": out1},
+        deps=_deps(by_node={"n1": [(task, "/tmp/slow.log")]}, now=5000.0, eta_tracker=eta_tracker),
+    )
+    assert task["eta_source"] == "observed_progress_bootstrap"
+    assert task["eta_seconds"] == (128 - 32) * 2000
+    assert tui._fmt_eta(task, {}) == "~53.3h live 32/128"
+
+    # Once step=33 arrives 1000s later, seamlessly switches to windowed rate.
+    task["elapsed"] = 65000
+    out2 = out1 + 'SCHEDULEURM_PROGRESS {"step": 33, "total": 128}\n'
+    refresh_eta_from_logs(
+        state,
+        tail_outputs={"n1": out2},
+        deps=_deps(by_node={"n1": [(task, "/tmp/slow.log")]}, now=6000.0, eta_tracker=eta_tracker),
+    )
+    assert task["eta_source"] == "observed_progress_window"
+    assert task["eta_seconds"] == (128 - 33) * 1000
+
+    # Meanwhile a resumed task waiting for sample #2 surfaces "? live 60/128" instead of hiding progress.
+    resumed = _task("t-res", log_path="/tmp/res.log", elapsed=5000, resume_from="/ckpt/step60.pt")
+    res_state = {"tasks": [resumed]}
+    out_r = '===ETA_LOG_t-res===\nSCHEDULEURM_PROGRESS {"step": 60, "total": 128}\n'
+    refresh_eta_from_logs(
+        res_state,
+        tail_outputs={"n1": out_r},
+        deps=_deps(
+            by_node={"n1": [(resumed, "/tmp/res.log")]},
+            runtime_total_by_id={"t-res": 1000},
+            now=5000.0,
+            eta_tracker=eta_tracker,
+        ),
+    )
+    assert resumed["eta_source"] == "runtime_history_overrun"
+    assert tui._fmt_eta(resumed, {}) == "? live 60/128"

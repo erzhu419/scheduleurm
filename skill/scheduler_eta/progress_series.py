@@ -126,6 +126,36 @@ def update_and_project_progress_series(
         }
 
     if len(samples) < 2:
+        # Zero-wait bootstrap for authoritative runs proven to have started from
+        # step 0/1 (not checkpoint-resumed), so slow-step jobs (e.g. 20-40 min/step)
+        # show an immediate estimate right after startup or daemon restart instead
+        # of waiting a full step for sample #2. Automatically superseded once >=2
+        # distinct samples arrive.
+        elapsed = max(0.0, float(elapsed_s or 0.0))
+        if (
+            authoritative
+            and obs.get("started_from_zero")
+            and not task.get("resume_from")
+            and cur >= 2
+            and tot > cur
+            and elapsed >= 60.0
+        ):
+            unit_s = elapsed / float(cur)
+            if unit_s > 0 and math.isfinite(unit_s):
+                eta_s = int(max(0.0, float(tot - cur) * unit_s + future_s))
+                return {
+                    "source": "observed_progress_bootstrap",
+                    "eta_s": eta_s,
+                    "total_s": int(elapsed + eta_s),
+                    "current": cur,
+                    "total_units": tot,
+                    "unit_s": unit_s,
+                    "window_points": 1,
+                    "progress_line": (
+                        f"{unit}={cur}/{tot}; ~{unit_s:.1f}s/{unit} (bootstrap)"
+                        + (f"; future_phases={future_s:.0f}s" if unfinished_phases else "")
+                    ),
+                }
         return None
 
     window = samples[-WINDOW_SIZE:]

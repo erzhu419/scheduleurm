@@ -1673,10 +1673,11 @@ def _parse_structured_rows(
     protocol: dict,
     marker: Any,
     allow_fraction: bool = False,
-) -> tuple[list[tuple[int, float]], Optional[tuple[dict, int, int, str, str]]]:
+) -> tuple[list[tuple[int, float]], Optional[tuple[dict, int, int, str, str]], Optional[int]]:
     points: list[tuple[int, float]] = []
     latest: Optional[tuple[dict, int, int, str, str]] = None
     context = None
+    first_current: Optional[int] = None
     for raw_line in (text or "").splitlines():
         line = raw_line.strip()
         is_contract_line = False
@@ -1722,6 +1723,9 @@ def _parse_structured_rows(
             if context != new_context or (points and
                     (current < points[-1][0] or stamp < points[-1][1])):
                 points = []
+                first_current = current
+            elif first_current is None:
+                first_current = current
             context = new_context
             latest = (row, current, total, str(row.get("unit") or unit), key)
             if stamp >= 0:
@@ -1760,6 +1764,9 @@ def _parse_structured_rows(
                     if context != new_context or (points and
                             (current < points[-1][0] or stamp < points[-1][1])):
                         points = []
+                        first_current = current
+                    elif first_current is None:
+                        first_current = current
                     context = new_context
                     latest = (row, current, total, str(row.get("unit") or "pct"), "fraction")
                     if stamp >= 0:
@@ -1767,7 +1774,7 @@ def _parse_structured_rows(
                             points[-1] = (current, stamp)
                         else:
                             points.append((current, stamp))
-    return points, latest
+    return points, latest, first_current
 
 
 def _structured_whole_job_gate(row: dict, protocol: dict) -> tuple[bool, float, bool]:
@@ -1800,13 +1807,18 @@ def parse_progress_observation(tail_text: str, cmd: Optional[str] = None) -> Opt
         block = _extract_marked_block(tail_text, start_m, end_m)
         if not block:
             continue
-        _pts, latest = _parse_structured_rows(
+        _pts, latest, first_cur = _parse_structured_rows(
             block, cmd=cmd, protocol=protocol, marker=marker, allow_fraction=True,
         )
         if latest is not None:
             row, current, total, unit, key = latest
             ok_whole, future_s, unfinished = _structured_whole_job_gate(row, protocol)
             ctx = f"{source_name}:{key}:{total}:{row.get('phase')}:{row.get('phase_index')}/{row.get('phase_count')}"
+            started_from_zero = bool(
+                row.get("resumed") is False
+                or row.get("start_unit") == 0
+                or (first_cur is not None and first_cur <= 1)
+            )
             return {
                 "current": current,
                 "total": total,
@@ -1814,6 +1826,7 @@ def parse_progress_observation(tail_text: str, cmd: Optional[str] = None) -> Opt
                 "context": ctx,
                 "source": source_name,
                 "authoritative": True,
+                "started_from_zero": started_from_zero,
                 "whole_job_ok": ok_whole,
                 "future_s": future_s,
                 "unfinished_phases": unfinished,
@@ -1824,7 +1837,7 @@ def parse_progress_observation(tail_text: str, cmd: Optional[str] = None) -> Opt
             line for line in tail_text.splitlines()
             if line.strip().startswith("SCHEDULEURM_PROGRESS ")
         )
-        _pts, latest = _parse_structured_rows(
+        _pts, latest, first_cur = _parse_structured_rows(
             contract_lines, cmd=cmd, protocol=protocol, marker=marker, allow_fraction=True,
         )
         if latest is not None:
@@ -1838,12 +1851,13 @@ def parse_progress_observation(tail_text: str, cmd: Optional[str] = None) -> Opt
                 "context": ctx,
                 "source": "observed_progress_window",
                 "authoritative": True,
+                "started_from_zero": bool(first_cur is not None and first_cur <= 1),
                 "whole_job_ok": ok_whole,
                 "future_s": future_s,
                 "unfinished_phases": unfinished,
             }
 
-    _pts, latest = _parse_structured_rows(
+    _pts, latest, _first_cur = _parse_structured_rows(
         tail_text, cmd=cmd, protocol=protocol, marker=marker, allow_fraction=False,
     )
     if latest is not None:
@@ -1891,17 +1905,17 @@ def structured_progress_projection(tail_text: str, elapsed_s: float,
     art_block = _extract_marked_block(tail_text, _ARTIFACT_PROGRESS_START, _ARTIFACT_PROGRESS_END)
     if pf_block:
         source_default = "progress_file"
-        points, latest = _parse_structured_rows(
+        points, latest, _first_cur = _parse_structured_rows(
             pf_block, cmd=cmd, protocol=protocol, marker=marker, allow_fraction=True,
         )
     elif art_block:
         source_default = "artifact_progress"
-        points, latest = _parse_structured_rows(
+        points, latest, _first_cur = _parse_structured_rows(
             art_block, cmd=cmd, protocol=protocol, marker=marker, allow_fraction=True,
         )
     else:
         source_default = "progress_window"
-        points, latest = _parse_structured_rows(
+        points, latest, _first_cur = _parse_structured_rows(
             tail_text, cmd=cmd, protocol=protocol, marker=marker, allow_fraction=False,
         )
     if latest is None:

@@ -162,6 +162,8 @@ def _fmt_eta(t, hist):
     progress = f" {current}/{total}" if current > 0 and total >= current else ""
     if eta > 0:
         if source in ("runtime_history_overrun", "duration_ewma_overrun"):
+            if progress and "(sampling rate)" in str(t.get("last_progress_line") or ""):
+                return f"? live{progress}"
             return "? hist"
         return f"~{_fmt_min(eta)} {tag}{progress}"
     if t.get("status") == "running" and total > 0 and current >= total:

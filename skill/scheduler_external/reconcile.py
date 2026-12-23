@@ -227,6 +227,16 @@ def _adopt_group(
         "auto_adopted": True,
         "notified_launch": True,
     }
+    other_tid = next((str(p.get("other_sched_task_id") or "") for p in procs if p.get("other_sched_task_id")), "")
+    progress_file = next((str(p.get("progress_file") or "") for p in procs if p.get("progress_file")), "")
+    if other_tid:
+        task["other_scheduler_task_id"] = other_tid
+    if progress_file:
+        task["progress_file"] = progress_file
+    if progress_file.endswith(".progress.json"):
+        task["log_path"] = progress_file[:-len(".progress.json")]
+    elif other_tid and node != "local":
+        task["log_path"] = f"/tmp/sched_{other_tid}.log"
     state["tasks"].append(task)
     return task
 

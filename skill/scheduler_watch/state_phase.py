@@ -6,6 +6,11 @@ import time as _time
 from dataclasses import dataclass
 from typing import Any, Callable
 
+try:
+    from scheduler_probe.processes import enrich_adopted_tasks_from_snapshots
+except ModuleNotFoundError:
+    from ..scheduler_probe.processes import enrich_adopted_tasks_from_snapshots
+
 
 @dataclass(frozen=True)
 class WatchStatePhaseDeps:
@@ -211,6 +216,7 @@ def run_watch_state_phase(
             probe_data=auto_adopt_probe_data,
         )
         auto_adopt_completed = True
+    enrich_adopted_tasks_from_snapshots(state, nodes)
     record_phase(
         "mark_notified_auto_adopt",
         phase_t0,

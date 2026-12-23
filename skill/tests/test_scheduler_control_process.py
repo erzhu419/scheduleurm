@@ -89,3 +89,13 @@ def test_lease_agents_are_control_processes_but_their_workloads_are_not():
     assert not control.is_scheduler_control_cmdline("python3 /other/step_agent.py 1", **common)
     assert not control.is_scheduler_control_cmdline(
         "python3 -m worker --path /work/.slurm_leases/lease_agent.py --lease-dir x", **common)
+
+
+def test_queue_shadow_daemon_is_filtered_as_control_process():
+    common = dict(scheduler_file=SCHEDULER_FILE, control_subcommands=SUBCOMMANDS, path_markers=MARKERS)
+    assert control.is_scheduler_control_cmdline(
+        "/usr/bin/python3 /home/user/.local/lib/scheduleurm/queue_shadow.py serve", **common,
+    )
+    assert not control.is_scheduler_control_cmdline(
+        "python3 /home/user/other_project/queue_shadow.py serve", **common,
+    )

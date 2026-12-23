@@ -151,3 +151,33 @@ def test_cpu_adopt_is_reclassified_when_group_parent_creates_cuda_context():
     assert "local:GPU2" in task["description"]
     refresh_adopted_resources(state, [[]], [[cpu]], deps=_deps())
     assert task["gpu_idx"] == 2
+
+
+def test_cross_scheduler_env_metadata_recovers_remote_log_and_progress_file():
+    def run_on(node, cmd, **kwargs):
+        return (
+            0,
+            "202|alice|150.0|4096|200|/work/Proj|0;tid=t47152;pf=/tmp/sched_t47152.log.progress.json|python run.py\n",
+            "",
+        )
+
+    deps = _deps(run_on=run_on)
+    deps.node_configs["gpu_a"] = {"host": "gpu_a"}
+    procs = node_cpu_processes("gpu_a", deps=deps)
+    assert procs[0]["other_sched_task_id"] == "t47152"
+    assert procs[0]["progress_file"] == "/tmp/sched_t47152.log.progress.json"
+
+    task = {
+        "id": "t999",
+        "status": "running",
+        "node": "gpu_a",
+        "auto_adopted": True,
+        "remote_pids": [202],
+        "log_path": None,
+        "cpu_cores": 1,
+        "ram_mb": 1000,
+    }
+    refresh_adopted_resources({"tasks": [task]}, [[]], [procs], deps=deps)
+    assert task["other_scheduler_task_id"] == "t47152"
+    assert task["progress_file"] == "/tmp/sched_t47152.log.progress.json"
+    assert task["log_path"] == "/tmp/sched_t47152.log"

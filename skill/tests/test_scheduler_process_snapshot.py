@@ -265,3 +265,186 @@ def test_local_idle_gpu_project_is_kept_without_changing_remote_fallback(tmp_pat
     rows = external_display_tasks({"tasks": []}, nodes, is_control_process=lambda *args: False)
 
     assert [(row["node"], row["project"]) for row in rows] == [("local", "BAPR"), ("node003", "fluent")]
+
+
+def test_ddp_launcher_and_gpu_workers_merge_into_one_row_with_slurm_metadata():
+    launcher = dict(
+        _proc(58924, owner="shared_acct", pgid=58924),
+        ppid=58920,
+        ancestors=[58920],
+        pcpu=0.3,
+        rss_mb=220,
+        comm="python",
+        cmdline="/work/env/bin/python -m torch.distributed.run --standalone --nproc_per_node=4 -m pkg.train",
+        cwd="/home/shared_acct/scheduleurm_work/proj_a",
+        slurm_job_id="20611",
+    )
+    workers = [
+        dict(
+            _proc(68256 + i, owner="shared_acct", pgid=68256 + i),
+            ppid=68237,
+            ancestors=[68237, 58924, 58920],
+            pcpu=110.0,
+            rss_mb=1500,
+            comm="python",
+            cmdline="/work/env/bin/python -u -m pkg.train --seed 0",
+            cwd="/home/shared_acct/scheduleurm_work/proj_a",
+            gpus=[{"idx": i, "used_mb": 5000}],
+            slurm_job_id="20611",
+        )
+        for i in range(4)
+    ]
+    nodes = [{"name": "node007", "alive": True, "process_snapshot": {
+        "received_at": 2000, "processes": [launcher, *workers],
+    }}]
+
+    rows = external_display_tasks({"tasks": []}, nodes, is_control_process=lambda *args: False, now=2010)
+
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["process_group"] == 58924
+    assert row["gpu_indices"] == [0, 1, 2, 3]
+    assert row["current_vram_mb"] == 20000
+    assert row["slurm_job_id"] == "20611"
+    assert row["project"] == "proj_a"
+    assert row["description"] == "python (4 GPU, 5 procs) [sbatch #20611]"
+    assert "-m pkg.train" in row["cmd"]
+
+
+def test_observed_sbatch_task_computes_live_eta_from_stdout_progress_snippet():
+    from skill import tui
+
+    snippet = (
+        'SCHEDULEURM_PROGRESS {"step": 1, "total": 128}\n'
+        'SCHEDULEURM_PROGRESS {"step": 15, "total": 128}\n'
+    )
+    proc = dict(
+        _proc(68256, owner="shared_acct", pgid=58924),
+        elapsed_s=15000,
+        cwd="/home/shared_acct/scheduleurm_work/proj_a",
+        gpus=[{"idx": 0, "used_mb": 5000}],
+        slurm_job_id="20611",
+        log_path="/home/shared_acct/scheduleurm_work/slurm_20611.out",
+        progress_snippet=snippet,
+    )
+    series_cache = {}
+    nodes = [{"name": "node007", "alive": True, "process_snapshot": {
+        "received_at": 20000, "processes": [proc],
+    }}]
+    row, = external_display_tasks(
+        {"tasks": []}, nodes, is_control_process=lambda *args: False,
+        now=20010, eta_series_cache=series_cache,
+    )
+    assert row["log_path"] == "/home/shared_acct/scheduleurm_work/slurm_20611.out"
+    assert row["eta_source"] == "observed_progress_bootstrap"
+    assert row["eta_seconds"] == (128 - 15) * 1000
+    assert tui._fmt_eta(row, {}) == "~31.4h live 15/128"
+
+    proc2 = dict(
+        proc,
+        elapsed_s=15600,
+        progress_snippet=snippet + 'SCHEDULEURM_PROGRESS {"step": 16, "total": 128}\n',
+    )
+    nodes2 = [{"name": "node007", "alive": True, "process_snapshot": {
+        "received_at": 20600, "processes": [proc2],
+    }}]
+    row2, = external_display_tasks(
+        {"tasks": []}, nodes2, is_control_process=lambda *args: False,
+        now=20610, eta_series_cache=series_cache,
+    )
+    assert row2["eta_source"] == "observed_progress_window"
+    assert row2["eta_seconds"] == (128 - 16) * 600
+    assert tui._fmt_eta(row2, {}) == "~18.7h live 16/128"
+
+
+def test_shared_account_workspace_owner_attribution_separates_mine_from_labmates():
+    from skill.scheduler_running.identity_runtime import build_running_identity_runtime_exports
+
+    class _FakeClaim:
+        @staticmethod
+        def scheduler_id():
+            return "own-sched-1"
+
+    ns = {
+        "_ClaimManager": _FakeClaim,
+        "_local_user": lambda: "alice",
+        "NODES": {
+            "node007": {
+                "ssh_user": "shared_lab",
+                "remote_workspace_root": "/home/shared_lab/scheduleurm_work",
+            },
+            "gpu_a": {
+                "ssh_user": "alice",
+            },
+        },
+    }
+    fmt = build_running_identity_runtime_exports(ns)["_format_task_owner"]
+
+    assert fmt({
+        "node": "node007",
+        "origin": "external",
+        "process_owner": "shared_lab",
+        "cwd": "/home/shared_lab/scheduleurm_work/proj_x",
+        "slurm_job_id": "20611",
+    }) == "alice:this"
+    assert fmt({
+        "node": "node007",
+        "origin": "external",
+        "process_owner": "shared_lab",
+        "cwd": "/home/shared_lab/scheduleurm_work/proj_y",
+    }) == "alice:this"
+    assert fmt({
+        "node": "node007",
+        "origin": "external",
+        "process_owner": "shared_lab",
+        "cwd": "/home/shared_lab/labmate/other_proj",
+    }) == "shared_lab:external?"
+    assert fmt({
+        "node": "node007",
+        "origin": "external",
+        "process_owner": "shared_lab",
+        "cwd": "/home/shared_lab/labmate/other_proj",
+        "other_scheduler_task_id": "t900",
+    }) == "shared_lab:other-sched"
+    assert fmt({
+        "node": "node007",
+        "origin": "external",
+        "process_owner": "other_user",
+        "cwd": "/home/shared_lab/scheduleurm_work/proj_x",
+    }) == "other_user:external?"
+    assert fmt({
+        "node": "gpu_a",
+        "origin": "external",
+        "auto_adopted": True,
+        "process_owner": "alice",
+        "other_scheduler_task_id": "t47152",
+    }) == "alice:this"
+
+
+def test_enrich_adopted_tasks_from_snapshots_backfills_cross_scheduler_log():
+    from skill.scheduler_probe.processes import enrich_adopted_tasks_from_snapshots
+
+    task = {
+        "id": "t238000",
+        "status": "running",
+        "node": "gpu_a",
+        "auto_adopted": True,
+        "remote_pids": [25174],
+        "process_group": 25168,
+        "log_path": None,
+    }
+    nodes = [{
+        "name": "gpu_a",
+        "process_snapshot": {
+            "processes": [
+                dict(
+                    _proc(25174, owner="alice", pgid=25168),
+                    pcpu=0.4,
+                    other_sched_task_id="t47152",
+                ),
+            ],
+        },
+    }]
+    assert enrich_adopted_tasks_from_snapshots({"tasks": [task]}, nodes) == 1
+    assert task["other_scheduler_task_id"] == "t47152"
+    assert task["log_path"] == "/tmp/sched_t47152.log"

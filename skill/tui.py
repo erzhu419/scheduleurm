@@ -152,7 +152,20 @@ def _int_or_default(value, default=-1):
 
 
 def _fmt_eta(t, hist):
-    if t.get("observed_only") or t.get("status") in TERMINAL_TASK_STATUSES:
+    if t.get("status") in TERMINAL_TASK_STATUSES:
+        return "-"
+    if t.get("observed_only"):
+        eta = _int_or_default(t.get("eta_seconds"), 0)
+        current = _int_or_default(t.get("runtime_current_unit"), 0)
+        total = _int_or_default(t.get("runtime_total_units"), 0)
+        progress = f" {current}/{total}" if current > 0 and total >= current else ""
+        if eta > 0:
+            tag = sch._eta_source_tag(t.get("eta_source")) if hasattr(sch, "_eta_source_tag") else "live"
+            return f"~{_fmt_min(eta)} {tag}{progress}"
+        if t.get("status") == "running" and total > 0 and current >= total:
+            return "finishing live"
+        if progress and "(sampling rate)" in str(t.get("last_progress_line") or ""):
+            return f"? live{progress}"
         return "-"
     eta = _int_or_default(t.get("eta_seconds"), 0)
     source = sch._eta_source_base(t.get("eta_source"))
@@ -693,9 +706,17 @@ class TaskLogScreen(ModalScreen):
         self.dismiss()
 
 
-def _read_task_log_payload(task_id: str, lines: int = TASK_LOG_TAIL_LINES) -> dict:
+def _read_task_log_payload(
+    task_id: str,
+    lines: int = TASK_LOG_TAIL_LINES,
+    *,
+    fallback_task: dict | None = None,
+) -> dict:
     with sch.state_lock(shared=True, purpose="tui-task-log:snapshot"):
         task, source = sch._find_task_record(task_id, include_archive=True)
+    if not task and isinstance(fallback_task, dict) and fallback_task.get("log_path") and fallback_task.get("node"):
+        task = fallback_task
+        source = "observed"
     if not task:
         return {
             "ok": False,
@@ -1742,13 +1763,17 @@ class SchedulerTUI(App):
         if not tid:
             self.notify("no row selected", severity="warning", timeout=2)
             return
+        fallback_task = next(
+            (t for t in (self._snap.get("display_tasks") or []) if t.get("id") == tid),
+            None,
+        )
         self.notify(f"loading task-log {tid}...", timeout=2)
-        self._load_task_log_worker(str(tid))
+        self._load_task_log_worker(str(tid), fallback_task=fallback_task)
 
     @work(thread=True, exclusive=False, group="task-log")
-    def _load_task_log_worker(self, tid: str):
+    def _load_task_log_worker(self, tid: str, fallback_task: dict | None = None):
         try:
-            payload = _read_task_log_payload(tid, lines=TASK_LOG_TAIL_LINES)
+            payload = _read_task_log_payload(tid, lines=TASK_LOG_TAIL_LINES, fallback_task=fallback_task)
         except Exception as e:
             payload = {
                 "ok": False,
@@ -1914,6 +1939,10 @@ class SchedulerTUI(App):
                     vram = sch._format_mem_gb(t.get("peak_vram_mb", 0)) if t.get("peak_vram_mb") else (
                         sch._format_mem_gb(t.get("est_vram_mb", 0), approx=True) if t.get("est_vram_mb") else "-")
                 ram = _format_task_ram(t)
+                desc = str(t.get("description") or "")
+                other_tid = str(t.get("other_scheduler_task_id") or "").strip()
+                if other_tid and f"other-sched {other_tid}" not in desc:
+                    desc = f"{desc} [other-sched {other_tid}]".strip()
                 return {
                     "id": f"p{t['process_group']}" if t.get("observed_only") else t.get("id", "?"),
                     "status": _display_status(t, now),
@@ -1925,7 +1954,7 @@ class SchedulerTUI(App):
                     "vram": vram,
                     "ram": ram,
                     "eta": _fmt_eta(t, hist),
-                    "desc": (t.get("description") or "")[:60],
+                    "desc": desc[:60],
                 }
 
             structure_changed = layout_changed or current_id_order != new_id_order

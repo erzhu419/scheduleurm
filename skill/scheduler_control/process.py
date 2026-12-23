@@ -35,6 +35,10 @@ def is_scheduler_control_cmdline(
             if (part.endswith("/step_agent.py") and "/scripts/scheduleurm-" in part
                     and parts[i + 1].isdigit()):
                 return True
+            if (part.endswith("/scheduleurm/queue_shadow.py")
+                    or (os.path.basename(part) == "queue_shadow.py"
+                        and ("scheduleurm" in part or any(marker in part for marker in markers)))):
+                return True
         if os.path.basename(part) == "scheduler_tui_snapshot.py":
             norm = os.path.normpath(part)
             if (os.path.dirname(norm) == os.path.dirname(self_path)

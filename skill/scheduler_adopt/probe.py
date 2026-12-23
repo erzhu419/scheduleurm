@@ -22,6 +22,28 @@ class AdoptProbeDeps:
     descendants_cap: int = 500
 
 
+def _parse_sl_meta(raw: str) -> tuple[bool, str, str]:
+    """Parse sl field supporting legacy '0'/'1' and '0;tid=...;pf=...' metadata."""
+    parts = str(raw or "").strip().split(";")
+    is_slurm = bool(parts and parts[0].strip() == "1")
+    other_tid = ""
+    progress_file = ""
+    for part in parts[1:]:
+        if part.startswith("tid="):
+            other_tid = part[4:].strip()
+        elif part.startswith("pf="):
+            progress_file = part[3:].strip()
+    return is_slurm, other_tid, progress_file
+
+
+def _recovered_remote_log_path(other_tid: str, progress_file: str, node_info: dict) -> Optional[str]:
+    if progress_file and progress_file.endswith(".progress.json"):
+        return progress_file[:-len(".progress.json")]
+    if other_tid and node_info.get("host") is not None:
+        return f"/tmp/sched_{other_tid}.log"
+    return None
+
+
 def node_processes(name: str, *, deps: AdoptProbeDeps) -> list[dict]:
     """Fetch GPU compute processes and metadata from one Linux node."""
     if deps.node_is_windows(name):
@@ -40,6 +62,10 @@ def node_processes(name: str, *, deps: AdoptProbeDeps) -> list[dict]:
         "  pc=$(ps -o pcpu= -p \"$p\" 2>/dev/null | tr -d ' '); "
         "  pg=$(ps -o pgid= -p \"$p\" 2>/dev/null | tr -d ' '); "
         "  sl=0; grep -aqE 'SLURM_JOB_ID=|SLURM_JOBID=' /proc/$p/environ 2>/dev/null && sl=1; "
+        "  stid=$(tr '\\0' '\\n' < /proc/$p/environ 2>/dev/null | sed -n 's/^SCHEDULEURM_TASK_ID=//p' | head -n 1 | tr -d '|;'); "
+        "  spf=$(tr '\\0' '\\n' < /proc/$p/environ 2>/dev/null | sed -n 's/^SCHEDULEURM_PROGRESS_FILE=//p' | head -n 1 | tr -d '|;'); "
+        "  [ -n \"$stid\" ] && sl=\"${sl};tid=${stid}\"; "
+        "  [ -n \"$spf\" ] && sl=\"${sl};pf=${spf}\"; "
         "  cl=$(head -c 4096 /proc/$p/cmdline 2>/dev/null | tr '\\0' ' ' | sed 's/[[:space:]]*$//'); "
         "  echo \"${p}|${o}|${c}|${r}|${pc}|${pg}|${sl}|${cl}\"; "
         "done"
@@ -84,10 +110,10 @@ def node_processes(name: str, *, deps: AdoptProbeDeps) -> list[dict]:
         pgid = None
         if len(bits) >= 6 and bits[5].strip().isdigit():
             pgid = int(bits[5].strip())
-        is_slurm = len(bits) >= 7 and bits[6].strip() == "1"
+        is_slurm, other_tid, progress_file = _parse_sl_meta(bits[6] if len(bits) >= 7 else "")
         cmdline = bits[7].strip() if len(bits) >= 8 else ""
         try:
-            pid_meta[int(bits[0])] = (owner, cwd, rss_kb, pcpu, pgid, is_slurm, cmdline)
+            pid_meta[int(bits[0])] = (owner, cwd, rss_kb, pcpu, pgid, is_slurm, other_tid, progress_file, cmdline)
         except ValueError:
             continue
 
@@ -104,10 +130,10 @@ def node_processes(name: str, *, deps: AdoptProbeDeps) -> list[dict]:
         gpu_idx = bus_to_idx.get(parts[0])
         if gpu_idx is None:
             continue
-        owner, cwd, rss_kb, pcpu, pgid, is_slurm, cmdline = pid_meta.get(
-            pid, ("", "", 0, 0.0, None, False, "")
+        owner, cwd, rss_kb, pcpu, pgid, is_slurm, other_tid, progress_file, cmdline = pid_meta.get(
+            pid, ("", "", 0, 0.0, None, False, "", "", "")
         )
-        out_list.append({
+        entry = {
             "node": name,
             "pid": pid,
             "gpu_idx": gpu_idx,
@@ -119,7 +145,12 @@ def node_processes(name: str, *, deps: AdoptProbeDeps) -> list[dict]:
             "pgid": pgid or pid,
             "cmdline": cmdline,
             "is_slurm": is_slurm,
-        })
+        }
+        if other_tid:
+            entry["other_sched_task_id"] = other_tid
+        if progress_file:
+            entry["progress_file"] = progress_file
+        out_list.append(entry)
     return out_list
 
 
@@ -267,6 +298,10 @@ def node_cpu_processes(name: str, *, deps: AdoptProbeDeps) -> list[dict]:
         f"  pg=$(ps -o pgid= -p $p 2>/dev/null | tr -d ' '); "
         f"  cwd=$(readlink /proc/$p/cwd 2>/dev/null); "
         f"  sl=0; grep -aqE 'SLURM_JOB_ID=|SLURM_JOBID=' /proc/$p/environ 2>/dev/null && sl=1; "
+        f"  stid=$(tr '\\0' '\\n' < /proc/$p/environ 2>/dev/null | sed -n 's/^SCHEDULEURM_TASK_ID=//p' | head -n 1 | tr -d '|;'); "
+        f"  spf=$(tr '\\0' '\\n' < /proc/$p/environ 2>/dev/null | sed -n 's/^SCHEDULEURM_PROGRESS_FILE=//p' | head -n 1 | tr -d '|;'); "
+        f"  [ -n \"$stid\" ] && sl=\"${{sl}};tid=${{stid}}\"; "
+        f"  [ -n \"$spf\" ] && sl=\"${{sl}};pf=${{spf}}\"; "
         f"  cl=$(head -c 4096 /proc/$p/cmdline 2>/dev/null | tr '\\0' ' ' | sed 's/[[:space:]]*$//'); "
         f"  echo \"${{p}}|${{own}}|${{pcpu}}|${{rss}}|${{pg}}|${{cwd}}|${{sl}}|${{cl}}\"; "
         f"done"
@@ -291,9 +326,9 @@ def node_cpu_processes(name: str, *, deps: AdoptProbeDeps) -> list[dict]:
         except ValueError:
             continue
         cwd = bits[5].strip()
-        is_slurm = len(bits) >= 7 and bits[6].strip() == "1"
+        is_slurm, other_tid, progress_file = _parse_sl_meta(bits[6] if len(bits) >= 7 else "")
         cmdline = bits[7].strip() if len(bits) >= 8 else ""
-        out_list.append({
+        entry = {
             "node": name,
             "pid": pid,
             "owner": owner,
@@ -306,7 +341,12 @@ def node_cpu_processes(name: str, *, deps: AdoptProbeDeps) -> list[dict]:
             "pgid": pgid,
             "cmdline": cmdline,
             "is_slurm": is_slurm,
-        })
+        }
+        if other_tid:
+            entry["other_sched_task_id"] = other_tid
+        if progress_file:
+            entry["progress_file"] = progress_file
+        out_list.append(entry)
     return out_list
 
 
@@ -319,10 +359,16 @@ def refresh_adopted_resources(state: dict, gpu_proc_lists: list, cpu_proc_lists:
         for proc in plist:
             gpu_by_pid.setdefault((proc["node"], proc["pid"]), []).append(proc)
             gpu_by_group.setdefault((proc["node"], proc.get("pgid")), []).append(proc)
+    pid_meta_extra = {}
     for plist in gpu_proc_lists + cpu_proc_lists:
         for proc in plist:
             key = (proc["node"], proc["pid"])
             pid_stats[key] = (proc.get("pcpu", 0.0), proc.get("rss_mb", 0), proc.get("pgid"))
+            if proc.get("other_sched_task_id") or proc.get("progress_file"):
+                pid_meta_extra[key] = (
+                    str(proc.get("other_sched_task_id") or ""),
+                    str(proc.get("progress_file") or ""),
+                )
     for task in state["tasks"]:
         if task.get("status") != "running" or not task.get("auto_adopted"):
             continue
@@ -352,6 +398,18 @@ def refresh_adopted_resources(state: dict, gpu_proc_lists: list, cpu_proc_lists:
         pgids_seen = set()
         seen = 0
         for pid in pids:
+            if (node, pid) in pid_meta_extra:
+                other_tid, progress_file = pid_meta_extra[(node, pid)]
+                if other_tid and not task.get("other_scheduler_task_id"):
+                    task["other_scheduler_task_id"] = other_tid
+                if progress_file and not task.get("progress_file"):
+                    task["progress_file"] = progress_file
+                if not task.get("log_path"):
+                    recovered = _recovered_remote_log_path(
+                        other_tid, progress_file, deps.node_configs.get(node, {}) or {},
+                    )
+                    if recovered:
+                        task["log_path"] = recovered
             if (node, pid) not in pid_stats:
                 continue
             pcpu, rss_mb, pgid = pid_stats[(node, pid)]

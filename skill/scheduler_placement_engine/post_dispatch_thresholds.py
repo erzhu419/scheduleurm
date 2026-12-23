@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Callable
 
+from scheduler_node.gates import slurm_freemem_cold_start_deferred
+
 
 @dataclass(frozen=True)
 class PostDispatchThresholdDeps:
@@ -278,6 +280,8 @@ def _enforce_ram_headroom(
     evicted_set: set,
     deps: PostDispatchThresholdDeps,
 ) -> None:
+    if slurm_freemem_cold_start_deferred(node):
+        return
     ram = deps.node_ram_snapshot(node)
     if not ram or not ram.get("below_eviction_headroom"):
         return

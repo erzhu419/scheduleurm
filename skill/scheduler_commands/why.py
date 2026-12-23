@@ -8,6 +8,7 @@ from scheduler_cpu.lease_capacity import (
     unavailable_lease_reason,
 )
 from scheduler_dispatch.core import DispatchAccountingDeps, prepare_dispatch_node_accounting
+from scheduler_node.gates import node_is_gpu_server, slurm_freemem_cold_start_deferred
 from scheduler_node.reservations import blocked_reserved_nodes
 
 
@@ -62,6 +63,16 @@ def explain_node_fit(task: dict, node_state: dict, *, deps: WhyCommandDeps) -> s
     if not soft_require_pool and require and require != name:
         return f"require-node-mismatch: task requires {require}"
 
+    if node_info.get("only_when_targeted"):
+        targeted = (
+            require == name
+            or task.get("preferred_node") == name
+            or name in allowed_nodes
+            or name in soft_require_pool
+        )
+        if not targeted:
+            return "only-when-targeted: node requires explicit require/preferred/allowed targeting"
+
     if name in deps.blocked_nodes_for_task(task):
         return "BLOCKED: pending env_missing/python_import escalation against this signature/cwd/project"
 
@@ -78,8 +89,18 @@ def explain_node_fit(task: dict, node_state: dict, *, deps: WhyCommandDeps) -> s
 
     cpu_only = (task.get("est_vram_mb") or 0) <= 0
     if cpu_only:
+        notes = []
+        if (
+            node_is_gpu_server(node_state, node_info)
+            and require != name
+            and task.get("preferred_node") != name
+        ):
+            notes.append("GPU-server fallback only")
+        if slurm_freemem_cold_start_deferred(node_state):
+            notes.append("Slurm FreeMem excludes cache; MemAvailable verified on lease launch")
+        note_text = f" ({'; '.join(notes)})" if notes else ""
         return (f"FITS (CPU-only): free_cpu={node_state.get('free_cpu')} "
-                f"free_ram={node_state.get('free_ram_mb')}MB{soft_note}")
+                f"free_ram={node_state.get('free_ram_mb')}MB{note_text}{soft_note}")
 
     cpu_fallback_node = (
         deps.node_is_windows(name)

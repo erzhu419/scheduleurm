@@ -220,6 +220,112 @@ def _parse_squeue_gres_gpu(gres_text):
     return max(0, total)
 
 
+def _slurm_freemem_excludes_cache(version_text):
+    """Return True for Slurm < 20.11 where scontrol FreeMem reports MemFree."""
+    parts = []
+    for token in str(version_text or "").strip().split("."):
+        digits = ""
+        for ch in token:
+            if ch.isdigit():
+                digits += ch
+            else:
+                break
+        if not digits:
+            break
+        parts.append(int(digits))
+        if len(parts) >= 2:
+            break
+    if len(parts) < 2:
+        return False
+    return (parts[0], parts[1]) < (20, 11)
+
+
+_HOST_MEM_CACHE_TTL_S = 180.0
+
+
+def _host_mem_cache_paths(lease_root):
+    return (
+        os.path.join(lease_root, "host_mem_cache.json"),
+        os.path.join(lease_root, ".host_mem_cache.lock"),
+    )
+
+
+def _read_host_mem_cache(lease_root, now, ttl_s=_HOST_MEM_CACHE_TTL_S):
+    cache_path, _ = _host_mem_cache_paths(lease_root)
+    raw = _read_json(cache_path, {})
+    if not isinstance(raw, dict):
+        return {}
+    fresh = {}
+    for node_name, entry in raw.items():
+        if not isinstance(entry, dict):
+            continue
+        try:
+            ts = float(entry.get("ts") or 0.0)
+            free_mb = int(entry.get("free_ram_mb") or 0)
+            total_mb = int(entry.get("total_ram_mb") or 0)
+        except (TypeError, ValueError):
+            continue
+        if free_mb > 0 and ts > 0.0 and (now - ts) <= ttl_s:
+            fresh[str(node_name)] = {
+                "free_ram_mb": free_mb,
+                "total_ram_mb": total_mb,
+                "ts": ts,
+            }
+    return fresh
+
+
+def _record_host_mem_cache(lease_root, updates, now, ttl_s=_HOST_MEM_CACHE_TTL_S):
+    if not updates:
+        return
+    os.makedirs(lease_root, exist_ok=True)
+    cache_path, lock_path = _host_mem_cache_paths(lease_root)
+    try:
+        with open(lock_path, "a+") as lock_fh:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+            try:
+                cur = _read_host_mem_cache(lease_root, now, ttl_s=ttl_s)
+                changed = False
+                for node_name, row in updates.items():
+                    free_mb = int(row.get("free_ram_mb") or 0)
+                    total_mb = int(row.get("total_ram_mb") or 0)
+                    if free_mb <= 0:
+                        continue
+                    prev = cur.get(node_name)
+                    if (
+                        prev is None
+                        or (now - prev["ts"]) >= 15.0
+                        or abs(prev["free_ram_mb"] - free_mb) >= 256
+                    ):
+                        cur[node_name] = {
+                            "free_ram_mb": free_mb,
+                            "total_ram_mb": total_mb,
+                            "ts": now,
+                        }
+                        changed = True
+                if changed:
+                    _atomic_write_json(cache_path, cur)
+            finally:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+    except OSError:
+        pass
+
+
+def _release_task_in_lease(broker_lock, lease_dir, task_key):
+    try:
+        with open(broker_lock, "a+") as lock_fh:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+            try:
+                tpath = os.path.join(lease_dir, "tasks.json")
+                reservations = _read_json(tpath, {})
+                if isinstance(reservations, dict) and task_key in reservations:
+                    reservations.pop(task_key, None)
+                    _atomic_write_json(tpath, reservations)
+            finally:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+    except OSError:
+        pass
+
+
 def _query_slurm_nodes(slurm_bin_dir, wanted_nodes):
     wanted = set(wanted_nodes)
     rc, out, err = _run_cmd([_slurm_bin(slurm_bin_dir, "scontrol"), "-o", "show", "nodes"], timeout=15)
@@ -252,12 +358,15 @@ def _query_slurm_nodes(slurm_bin_dir, wanted_nodes):
         total_gpus = _parse_tres_gpu(fields.get("CfgTRES")) or _parse_node_gres_gpu(fields.get("Gres"))
         alloc_gpus = _parse_tres_gpu(fields.get("AllocTRES"))
         state_raw = str(fields.get("State") or "UNKNOWN")
+        slurm_version = str(fields.get("Version") or "").strip()
         base_state = state_raw.split("+")[0].split("*")[0].upper()
         up = base_state in ("IDLE", "MIXED", "ALLOCATED", "COMPLETING") and "DRAIN" not in state_raw.upper() and "DOWN" not in state_raw.upper()
         nodes[name] = {
             "name": name,
             "state": state_raw,
             "up": up,
+            "slurm_version": slurm_version,
+            "slurm_freemem_excludes_cache": _slurm_freemem_excludes_cache(slurm_version),
             "slurm_total_cpus": total_cpus,
             "slurm_alloc_cpus": alloc_cpus,
             "slurm_idle_cpus": max(0, total_cpus - alloc_cpus),
@@ -680,6 +789,8 @@ def cmd_probe(args):
         if l["healthy"]:
             leases_by_node.setdefault(l["node"], []).append(l)
 
+    host_mem_cache = _read_host_mem_cache(args.lease_root, now)
+    host_mem_updates = {}
     out_nodes = {}
     for name in args.nodes:
         snode = slurm_nodes.get(name)
@@ -773,6 +884,7 @@ def cmd_probe(args):
 
         free_ram = snode["free_ram_mb"]
         total_ram = snode["total_ram_mb"]
+        free_ram_source = "slurm_freemem"
         loadavg = _finite_nonneg_float(snode.get("loadavg"), 0.0)
         cores = snode["slurm_total_cpus"]
         user_threads = None
@@ -780,6 +892,7 @@ def cmd_probe(args):
         if freshest_host:
             if int(freshest_host.get("free_ram_mb") or 0) > 0:
                 free_ram = int(freshest_host["free_ram_mb"])
+                free_ram_source = "heartbeat_mem_available"
             if int(freshest_host.get("total_ram_mb") or 0) > 0:
                 total_ram = int(freshest_host["total_ram_mb"])
             if freshest_host.get("loadavg") is not None:
@@ -788,6 +901,17 @@ def cmd_probe(args):
                 cores = int(freshest_host["cores"])
             user_threads = freshest_host.get("user_threads")
             user_thread_limit = freshest_host.get("user_thread_limit")
+            if free_ram_source == "heartbeat_mem_available":
+                host_mem_updates[name] = {
+                    "free_ram_mb": free_ram,
+                    "total_ram_mb": total_ram,
+                }
+        elif name in host_mem_cache:
+            cached_mem = host_mem_cache[name]
+            free_ram = int(cached_mem["free_ram_mb"])
+            if int(cached_mem.get("total_ram_mb") or 0) > 0 and total_ram <= 0:
+                total_ram = int(cached_mem["total_ram_mb"])
+            free_ram_source = "cached_mem_available"
         node_active_leases = [
             l for l in leases if l["node"] == name and (l["healthy"] or l["starting"])
         ]
@@ -819,6 +943,9 @@ def cmd_probe(args):
             "expandable_slots": expandable_slots,
             "free_ram_mb": free_ram,
             "total_ram_mb": total_ram,
+            "free_ram_source": free_ram_source,
+            "slurm_version": snode.get("slurm_version") or "",
+            "slurm_freemem_excludes_cache": bool(snode.get("slurm_freemem_excludes_cache")),
             "loadavg": loadavg,
             "load_pending_cpus": load_pending_cpus,
             "cores": cores,
@@ -826,6 +953,7 @@ def cmd_probe(args):
             "user_thread_limit": user_thread_limit,
         }
 
+    _record_host_mem_cache(args.lease_root, host_mem_updates, now)
     result = {
         "ok": True,
         "ts": now,
@@ -1192,6 +1320,7 @@ def cmd_launch(args):
             hb = _read_json(os.path.join(lease_dir, "heartbeat.json")) or {}
             first = dict(hb, gpu_cards=hb.get("gpus") or [])
             if not _gpu_memory_fits(first, req):
+                _release_task_in_lease(broker_lock, lease_dir, task_key)
                 print(json.dumps({"ok": False, "error":
                     "slurm_lease_capacity: allocated GPU on %s lacks verified capacity" % node}))
                 return
@@ -1209,6 +1338,31 @@ def cmd_launch(args):
         lease_dir = chosen["lease_dir"]
         lease_id = chosen["lease_id"]
         slurm_job_id = chosen["slurm_job_id"]
+
+    # Verify host RAM against real /proc/meminfo MemAvailable from the live
+    # lease heartbeat before spawning the task, and refresh the host cache.
+    hb_launch = _read_json(os.path.join(lease_dir, "heartbeat.json")) or {}
+    host_launch = hb_launch.get("host") if isinstance(hb_launch.get("host"), dict) else {}
+    host_free_ram = int(host_launch.get("free_ram_mb") or 0)
+    host_total_ram = int(host_launch.get("total_ram_mb") or 0)
+    if host_free_ram > 0:
+        _record_host_mem_cache(
+            args.lease_root,
+            {node: {"free_ram_mb": host_free_ram, "total_ram_mb": host_total_ram}},
+            time.time(),
+        )
+        needed_ram_mb = max(0, int(req.get("needed_ram_mb") or 0))
+        ram_headroom_mb = max(0, int(req.get("ram_headroom_mb") or 0))
+        if (needed_ram_mb > 0 or ram_headroom_mb > 0) and (host_free_ram - needed_ram_mb < ram_headroom_mb):
+            _release_task_in_lease(broker_lock, lease_dir, task_key)
+            print(json.dumps({
+                "ok": False,
+                "error": (
+                    "slurm_lease_capacity: ram on %s insufficient "
+                    "(need %dMB, MemAvailable=%dMB, headroom=%dMB)"
+                ) % (node, needed_ram_mb, host_free_ram, ram_headroom_mb),
+            }))
+            return
 
     agent_resp = _send_agent_request(
         lease_dir,
@@ -1231,16 +1385,7 @@ def cmd_launch(args):
     )
     if not agent_resp.get("ok"):
         # Clean up our failed reservation.
-        with open(broker_lock, "a+") as lock_fh:
-            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
-            try:
-                tpath = os.path.join(lease_dir, "tasks.json")
-                reservations = _read_json(tpath, {})
-                if isinstance(reservations, dict) and task_key in reservations:
-                    reservations.pop(task_key, None)
-                    _atomic_write_json(tpath, reservations)
-            finally:
-                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+        _release_task_in_lease(broker_lock, lease_dir, task_key)
         print(json.dumps({"ok": False, "error": agent_resp.get("error") or "lease launch failed"}))
         return
 

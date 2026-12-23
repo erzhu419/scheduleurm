@@ -567,6 +567,9 @@ def probe_slurm_lease_nodes_batch(
                 "free_ram_mb": sched_free_ram,
                 "actual_free_ram_mb": free_ram,
                 "total_ram_mb": total_ram,
+                "free_ram_source": str(row.get("free_ram_source") or ""),
+                "slurm_version": str(row.get("slurm_version") or ""),
+                "slurm_freemem_excludes_cache": bool(row.get("slurm_freemem_excludes_cache")),
                 "free_cpu": free_slots,
                 "total_cpu": total_cpu,
                 "loadavg": loadavg,
@@ -848,6 +851,20 @@ class SlurmLeaseBackend:
             broker_payload["physical_worker_limit"] = max(
                 0, worker_budget - int(info.get("reserved_cpu_cores") or 0)
             )
+        needed_ram_mb = max(0, int(task.get("ram_mb") or 0))
+        fixed_headroom = info.get("ram_headroom_mb")
+        if fixed_headroom is not None:
+            ram_headroom_mb = max(0, int(fixed_headroom))
+        else:
+            frac_raw = info.get("ram_headroom_frac")
+            frac = 0.10 if frac_raw is None else float(frac_raw)
+            total_for_headroom = int(
+                (node_state or {}).get("total_ram_mb") or info.get("ram_mb") or 0
+            )
+            ram_headroom_mb = max(0, int(total_for_headroom * frac))
+        if needed_ram_mb > 0 or ram_headroom_mb > 0:
+            broker_payload["needed_ram_mb"] = needed_ram_mb
+            broker_payload["ram_headroom_mb"] = ram_headroom_mb
 
         try:
             ok, resp, err = _invoke_broker(

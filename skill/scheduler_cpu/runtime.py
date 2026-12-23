@@ -6,6 +6,8 @@ import re
 import sys
 from typing import Any, Mapping, Optional
 
+from scheduler_node.gates import node_is_gpu_server
+
 
 def _ns(namespace: Mapping[str, Any], name: str) -> Any:
     return namespace[name]
@@ -16,10 +18,24 @@ def build_cpu_runtime_exports(namespace: dict[str, Any]) -> dict[str, Any]:
         return _ns(namespace, "_ceil_div_impl")(a, b)
 
     def _cpu_labor_node_names() -> list:
+        nodes = _ns(namespace, "NODES")
+        node_is_windows = _ns(namespace, "_node_is_windows")
+        explicit = [
+            name for name, info in nodes.items()
+            if info.get("cpu_labor_node")
+            and not info.get("retired")
+            and not info.get("monitor_only")
+            and not node_is_windows(name)
+        ]
+        if explicit:
+            return explicit
         return [
-            name for name, info in _ns(namespace, "NODES").items()
-            if info.get("cpu_labor_node") and not info.get("retired")
-            and not _ns(namespace, "_node_is_windows")(name)
+            name for name, info in nodes.items()
+            if not info.get("retired")
+            and not info.get("monitor_only")
+            and not info.get("only_when_targeted")
+            and not node_is_windows(name)
+            and not node_is_gpu_server(None, info)
         ]
 
     def _cpu_slot_accounting_node_names() -> list:

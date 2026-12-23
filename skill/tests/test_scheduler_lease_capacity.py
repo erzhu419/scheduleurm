@@ -341,3 +341,164 @@ def test_broker_rechecks_host_loadavg_and_pending_startup_without_double_countin
     assert 33.0 <= pending <= 35.0
     child_lease["reservations"]["client:t1"]["reserved_at"] = now - 200.0
     assert broker["_load_pending_cpus"]([child_lease], now, 1) == 0.0
+
+
+def test_slurm_19_05_cold_start_freemem_defers_to_broker_memavailable_and_caches(
+        tmp_path, sch, monkeypatch, capsys):
+    broker = {"__name__": "test_broker"}
+    exec(LEASE_BROKER_SOURCE, broker)
+
+    assert broker["_slurm_freemem_excludes_cache"]("19.05.7") is True
+    assert broker["_slurm_freemem_excludes_cache"]("20.02.6") is True
+    assert broker["_slurm_freemem_excludes_cache"]("20.11.0") is False
+    assert broker["_slurm_freemem_excludes_cache"]("23.11.4") is False
+    assert broker["_slurm_freemem_excludes_cache"]("") is False
+
+    broker.update(
+        _query_user_jobs=lambda *a: {},
+        _scan_leases=lambda *a, **kw: [],
+        _query_slurm_nodes=lambda *a: {
+            "node004": dict(
+                name="node004", state="IDLE", up=True,
+                slurm_version="19.05.7", slurm_freemem_excludes_cache=True,
+                slurm_total_cpus=192, slurm_alloc_cpus=0, slurm_idle_cpus=192,
+                slurm_total_gpus=0, slurm_alloc_gpus=0, slurm_idle_gpus=0,
+                loadavg=29.0, total_ram_mb=192793, free_ram_mb=3328,
+            ),
+            "node_new": dict(
+                name="node_new", state="IDLE", up=True,
+                slurm_version="22.05.9", slurm_freemem_excludes_cache=False,
+                slurm_total_cpus=192, slurm_alloc_cpus=0, slurm_idle_cpus=192,
+                slurm_total_gpus=0, slurm_alloc_gpus=0, slurm_idle_gpus=0,
+                loadavg=10.0, total_ram_mb=192793, free_ram_mb=3328,
+            ),
+        },
+    )
+    broker["cmd_probe"](SimpleNamespace(
+        lease_root=str(tmp_path), slurm_bin_dir="", nodes=["node004", "node_new"],
+        qos="normal", max_total_cpus=0, max_total_gpus=0, max_jobs=0,
+        cpus_per_slot=1, gpu_vram_mb=0, batch_steps=False,
+    ))
+    probed = json.loads(capsys.readouterr().out)["nodes"]
+    assert probed["node004"]["free_ram_source"] == "slurm_freemem"
+    assert probed["node004"]["slurm_freemem_excludes_cache"] is True
+    assert probed["node_new"]["slurm_freemem_excludes_cache"] is False
+
+    configs = {
+        "node004": dict(slurm_lease=True, cpu_cores=96, physical_cores=96, reserved_cpu_cores=1,
+                        max_vram_per_task=0, ram_headroom_frac=0.10, slurm_lease_root=str(tmp_path)),
+        "node_new": dict(slurm_lease=True, cpu_cores=96, physical_cores=96, reserved_cpu_cores=1,
+                         max_vram_per_task=0, ram_headroom_frac=0.10, slurm_lease_root=str(tmp_path)),
+        "gpu_b": dict(host="gpu_b", cpu_cores=12, max_vram_per_task=None,
+                      capabilities=["cpu", "cuda"], ram_headroom_frac=0.10),
+    }
+
+    def run_on(node, cmd, **kw):
+        if ".scripts_version" in cmd:
+            return 0, "", ""
+        return 0, json.dumps(dict(ok=True, nodes=probed, qos="normal", qos_remaining_cpus=None,
+                                  user_slurm_jobs=0, max_slurm_jobs=0)), ""
+
+    states = probe_slurm_lease_nodes_batch(
+        ["node004", "node_new"],
+        deps=SlurmLeaseProbeDeps(node_configs=configs, run_on=run_on, now=lambda: 100.0),
+    )
+    monkeypatch.setattr(sch, "NODES", configs)
+    small_task = dict(id="t1", project="unit", status="queued", cpu_cores=4, ram_mb=1024, est_vram_mb=0)
+    huge_task = dict(id="t2", project="unit", status="queued", cpu_cores=4, ram_mb=180000, est_vram_mb=0)
+    gpu_node = dict(name="gpu_b", alive=True, free_cpu=12, total_cpu=12,
+                    free_ram_mb=400000, total_ram_mb=515000, running_count=0,
+                    gpus=[dict(idx=0, used_mb=0, free_mb=12000, total_mb=12288, util_pct=0)])
+
+    assert sch._node_resources_ok(small_task, states["node004"], configs["node004"])[0] is True
+    assert sch._node_resources_ok(small_task, states["node_new"], configs["node_new"])[0] is False
+    assert sch._node_resources_ok(huge_task, states["node004"], configs["node004"])[0] is False
+    assert sch.pick_placement(small_task, [states["node004"], gpu_node]) == ("node004", None)
+    assert "MemAvailable verified on lease launch" in sch._explain_node_fit(small_task, states["node004"])
+
+    lease_dir = tmp_path / "leases" / "lease-ram-1"
+    lease_dir.mkdir(parents=True)
+    (lease_dir / "heartbeat.json").write_text(json.dumps({
+        "ts": 1000.0,
+        "host": {"free_ram_mb": 26070, "total_ram_mb": 192793, "loadavg": 29.0},
+    }))
+    healthy_lease = dict(
+        lease_id="lease-ram-1", lease_dir=str(lease_dir), node="node004",
+        slurm_job_id="777", slurm_state="RUNNING", slurm_gpus=0,
+        healthy=True, starting=False, created_at=900.0,
+        slots_total=16, slots_used=0, slots_free=16, active_keys={}, reservations={},
+    )
+    broker.update(_scan_leases=lambda *a, **kw: [healthy_lease])
+    req_too_big = dict(
+        node="node004", task_key="k-big", reserved_slots=4,
+        needed_ram_mb=12000, ram_headroom_mb=19279,
+    )
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(req_too_big)))
+    broker["cmd_launch"](SimpleNamespace(lease_root=str(tmp_path), slurm_bin_dir=""))
+    resp_big = json.loads(capsys.readouterr().out)
+    assert resp_big["ok"] is False
+    assert "slurm_lease_capacity: ram on node004 insufficient" in resp_big["error"]
+    assert "MemAvailable=26070MB" in resp_big["error"]
+    assert "k-big" not in json.loads((lease_dir / "tasks.json").read_text())
+
+    broker.update(_scan_leases=lambda *a, **kw: [])
+    broker["cmd_probe"](SimpleNamespace(
+        lease_root=str(tmp_path), slurm_bin_dir="", nodes=["node004"],
+        qos="normal", max_total_cpus=0, max_total_gpus=0, max_jobs=0,
+        cpus_per_slot=1, gpu_vram_mb=0, batch_steps=False,
+    ))
+    probed_cached = json.loads(capsys.readouterr().out)["nodes"]["node004"]
+    assert probed_cached["free_ram_mb"] == 26070
+    assert probed_cached["free_ram_source"] == "cached_mem_available"
+
+    cached_state = dict(states["node004"], free_ram_mb=26070, free_ram_source="cached_mem_available")
+    assert sch._node_resources_ok(small_task, cached_state, configs["node004"])[0] is True
+    assert sch._node_resources_ok(dict(small_task, ram_mb=12000), cached_state, configs["node004"])[0] is False
+
+
+def test_post_dispatch_ram_eviction_ignores_cold_slurm_freemem_only():
+    from skill.scheduler_placement_engine import post_dispatch_thresholds as pdt
+
+    evictions = []
+    deps = pdt.PostDispatchThresholdDeps(
+        node_configs={"node004": {"ram_headroom_frac": 0.10}},
+        default_cpu_cores=1,
+        gpu_evict_stable_progress_min_age_s=60,
+        gpu_evict_rollback_max_age_s=300,
+        local_gpu_host_cpu_evict_pct=95,
+        effective_elapsed_s=lambda t: 10.0,
+        task_has_progress_evidence=lambda t: False,
+        task_progress_ratio=lambda t: None,
+        task_ram_pressure_mb=lambda t: int(t.get("current_ram_mb") or 0),
+        is_slurm_managed=lambda t: False,
+        task_evict_loss_protected=lambda t: False,
+        ckpt_task_evict_protected=lambda t: False,
+        task_ignores_one_third_pack_rule=lambda t, info: True,
+        local_cpu_pressure_high=lambda n, pct: (False, ""),
+        gpu_freeze_line_mb=lambda total: total,
+        gpu_threshold_snapshot=lambda g: {},
+        summarize_task_for_resource_log=lambda t: {"id": t["id"]},
+        node_ram_snapshot=lambda n: {"free_mb": n["free_ram_mb"], "headroom_mb": 19279,
+                                     "eviction_headroom_mb": 19279, "headroom_grace_mb": 0,
+                                     "below_eviction_headroom": n["free_ram_mb"] < 19279},
+        format_mem_gb=lambda mb: f"{mb}MB",
+        evict_to_queue=lambda victim, state, reason, kind: evictions.append(victim["id"]),
+        notify=lambda *a, **kw: None,
+        now=lambda: 1000.0,
+    )
+    state = {"tasks": [
+        {"id": "a", "status": "running", "node": "node004", "started_at": 900.0, "current_ram_mb": 2000},
+        {"id": "b", "status": "running", "node": "node004", "started_at": 900.0, "current_ram_mb": 4000},
+    ]}
+    cold_node = {
+        "name": "node004", "alive": True, "gpus": [],
+        "free_ram_mb": 3328, "total_ram_mb": 192793,
+        "slurm_lease_active": True, "slurm_freemem_excludes_cache": True,
+        "free_ram_source": "slurm_freemem",
+    }
+    pdt.enforce_post_dispatch_thresholds(state, [cold_node], deps=deps)
+    assert evictions == []
+
+    verified_low = dict(cold_node, free_ram_source="heartbeat_mem_available")
+    pdt.enforce_post_dispatch_thresholds(state, [verified_low], deps=deps)
+    assert evictions == ["b"]

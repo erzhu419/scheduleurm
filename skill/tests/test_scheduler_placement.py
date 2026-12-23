@@ -525,3 +525,75 @@ def test_no_fit_reason_omits_disabled_one_third_rule(sch, monkeypatch):
 
     assert "free<est+margin" in reason
     assert "1/3+grace" not in reason
+
+
+def test_pure_cpu_strictly_prefers_loaded_cpu_node_over_idle_gpu_servers(sch, monkeypatch):
+    busy_cpu = _cpu_node(
+        "node001", 96, free_cpu=4, observed_free_cpu=4,
+        cpu_hard_free=4, cpu_slot_reserved=92,
+    )
+    gpu_servers = [
+        _gpu_node("node007", total_cpu=32, free_cpu=32, observed_free_cpu=32, cpu_hard_free=32, gpus=[]),
+        _gpu_node("gpu_a", total_cpu=12, free_cpu=12, observed_free_cpu=12, cpu_hard_free=12),
+        _gpu_node("gpu_b", total_cpu=12, free_cpu=12, observed_free_cpu=12, cpu_hard_free=12),
+        _gpu_node("gpu_c", total_cpu=8, free_cpu=8, observed_free_cpu=8, cpu_hard_free=8),
+        _gpu_node("local", total_cpu=16, free_cpu=16, observed_free_cpu=16, cpu_hard_free=16),
+    ]
+    configs = {
+        **_cpu_configs([busy_cpu]),
+        **_gpu_configs(gpu_servers),
+    }
+    configs["node007"]["slurm_lease_gpus_enabled"] = True
+    configs["node007"]["capabilities"] = ["cpu", "cuda"]
+    monkeypatch.setattr(sch, "NODES", configs)
+    monkeypatch.setattr(
+        sch, "_candidate_runtime_seconds",
+        lambda task, node, gpu: 10 if node == "gpu_b" else 500,
+    )
+    task = _cpu_task(cpu_cores=4, stage_input_target="gpu_b")
+
+    assert sch.pick_placement(task, [busy_cpu, *gpu_servers]) == ("node001", None)
+
+
+def test_pure_cpu_falls_back_to_gpu_server_only_when_all_cpu_nodes_exhausted(sch, monkeypatch):
+    cpu_nodes = [
+        _cpu_node("node001", 96, free_cpu=4, observed_free_cpu=4, cpu_hard_free=4, cpu_slot_reserved=92),
+        _cpu_node("node002", 96, free_cpu=0, observed_free_cpu=0, cpu_hard_free=0, cpu_slot_reserved=96),
+    ]
+    gpu_nodes = [
+        _gpu_node("gpu_a", total_cpu=12, free_cpu=6, observed_free_cpu=6, cpu_hard_free=6),
+        _gpu_node("gpu_b", total_cpu=12, free_cpu=12, observed_free_cpu=12, cpu_hard_free=12),
+    ]
+    nodes = [*cpu_nodes, *gpu_nodes]
+    monkeypatch.setattr(sch, "NODES", {**_cpu_configs(cpu_nodes), **_gpu_configs(gpu_nodes)})
+    monkeypatch.setattr(sch, "_candidate_runtime_seconds", lambda *args: 0)
+
+    first = _cpu_task(cpu_cores=4)
+    first["node"], first["gpu_idx"] = sch.pick_placement(first, nodes)
+    assert (first["node"], first["gpu_idx"]) == ("node001", None)
+    sch._debit_node_resources_for_launch(nodes, first)
+
+    second = _cpu_task(cpu_cores=4)
+    assert sch.pick_placement(second, nodes) == ("gpu_b", None)
+
+
+@pytest.mark.parametrize("pin", ["require_node", "preferred_node", "staged_node"])
+def test_pure_cpu_explicit_gpu_pins_and_resume_locality_are_preserved(sch, monkeypatch, pin):
+    cpu_node = _cpu_node("node001", 96)
+    gpu_node = _gpu_node("gpu_b", total_cpu=12, free_cpu=12, observed_free_cpu=12, cpu_hard_free=12)
+    nodes = [cpu_node, gpu_node]
+    monkeypatch.setattr(sch, "NODES", {**_cpu_configs([cpu_node]), **_gpu_configs([gpu_node])})
+
+    assert sch.pick_placement(_cpu_task(**{pin: "gpu_b"}), nodes) == ("gpu_b", None)
+    assert sch.pick_placement(_cpu_task(resume_preferred_nodes=["gpu_b"]), nodes) == ("gpu_b", None)
+    assert sch.pick_placement(_cpu_task(allowed_nodes=["gpu_b"]), nodes) == ("gpu_b", None)
+
+
+def test_pure_cpu_preferred_gpu_full_falls_back_to_cpu_node_before_other_gpu(sch, monkeypatch):
+    cpu_node = _cpu_node("node001", 96, free_cpu=8, observed_free_cpu=8, cpu_hard_free=8, cpu_slot_reserved=88)
+    full_gpu = _gpu_node("gpu_a", total_cpu=12, free_cpu=0, observed_free_cpu=0, cpu_hard_free=0)
+    idle_gpu = _gpu_node("gpu_b", total_cpu=12, free_cpu=12, observed_free_cpu=12, cpu_hard_free=12)
+    nodes = [cpu_node, full_gpu, idle_gpu]
+    monkeypatch.setattr(sch, "NODES", {**_cpu_configs([cpu_node]), **_gpu_configs([full_gpu, idle_gpu])})
+
+    assert sch.pick_placement(_cpu_task(preferred_node="gpu_a"), nodes) == ("node001", None)

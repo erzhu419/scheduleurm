@@ -1,50 +1,55 @@
-# Scheduleurm 0.4.1
+# Scheduleurm 0.4.2
 
 Cross-platform maintenance release for **Linux / WSL** (wheel + sdist, Python
 3.10+) and **Windows 10/11 x64** (self-contained portable ZIP bundle).
 
-## What's fixed in 0.4.1
+## What's fixed in 0.4.2
 
-### Accurate Slurm Lease `CPU free` Accounting & Concurrency Guard
-- **Respect real host `loadavg` alongside Slurm allocations**: Previously,
-  Slurm lease nodes calculated `free_cpu` solely from Slurm's booked
-  `CPUAlloc`, ignoring out-of-Slurm shadow processes or oversubscribed jobs
-  (e.g., showing `16/32` free on a host already at `load=32.9`). `free_cpu`
-  now uses the conservative lower bound across Slurm allocations, live host
-  `loadavg`, and `reserved_cpu_cores` (even when `physical_cores` is omitted).
-- **Broker-lock launch race protection without double-counting**: The remote
-  Slurm broker now rechecks `max(committed, round(loadavg + pending_ema))`
-  under `.broker.lock` so concurrent clients launching onto shadow-loaded
-  nodes cannot oversubscribe physical cores during the 1-minute `loadavg`
-  ramp-up window (while excluding already-running external `.batch` parents),
-  and fixes a fallback bug when a freshly sampled heartbeat reports `loadavg=0.0`.
-- **Consistent expandable slots, GPU gating, and QoS batch planning**: Caps
-  `slurm_lease_expandable_slots` and per-GPU expansion/lease slot checks by
-  `free_cpu`, excludes load-saturated nodes from shared QoS contender counts
-  in `cpu_batch_plan`, and annotates CPU rejection reasons with
-  `load=<val> slurm_alloc=<n>` when host load is the limiting factor.
+### Strict CPU-First Placement for Pure-CPU Tasks
+- **Keep pure-CPU tasks off GPU servers unless CPU servers are exhausted**:
+  Pure-CPU workloads (`est_vram_mb <= 0`) now prioritize dedicated CPU-only
+  servers strictly ahead of GPU servers (`node_is_gpu_server`) before comparing
+  CPU load ratios. GPU servers are only used as fallback when no eligible
+  CPU-only server can fit the task, while explicit `require_node`,
+  `preferred_node`, `staged_node`, `resume_preferred_nodes`, and GPU-only
+  `allowed_nodes` pins remain preserved.
+- **Automatic non-GPU CPU batch pool & clearer `why` diagnostics**:
+  `_cpu_labor_node_names()` automatically falls back to non-GPU, non-Windows
+  compute nodes when `cpu_labor_node` is not explicitly tagged, and `why` /
+  `build_no_fit_reason` now clearly annotate `(GPU-server fallback only)` and
+  `only-when-targeted` exclusions.
 
-Includes all features from **0.4.0** (uncapped client `slurm_lease_max_jobs = 0`
-default, demand-driven Slurm GPU batch steps & elastic CPU slots, live multi-GPU
-telemetry & 10s NVML averaging, optional `windows_monitor_gpus: false`, accurate
-OOM/exit forensics & result-sync disk guard, and native Windows Codex account
-routing). See the
-[account panel guide](https://github.com/erzhu419/scheduleurm/blob/v0.4.1/packaging/README.md#optional-account-panel)
+### Slurm `< 20.11` Cold-Start `FreeMem` vs `MemAvailable` RAM Handling
+- **Stop false RAM rejections on warmed-up Linux page cache**: On Slurm
+  `< 20.11` (e.g. `19.05.7`), `scontrol show nodes` `FreeMem` reports Linux
+  `MemFree` without reclaimable page/slab cache, causing idle CPU nodes with
+  tens of GB of real `MemAvailable` to fail `ram_headroom_frac` before any
+  lease starts. The broker now detects Slurm `< 20.11`, persists recent
+  heartbeat `MemAvailable` readings (`host_mem_cache.json`, 180s TTL), defers
+  cold-start `MemFree`-only admission to the broker's launch-time check against
+  real `/proc/meminfo` `MemAvailable` (releasing reservations cleanly with
+  `slurm_lease_capacity:` if insufficient), and prevents false post-dispatch
+  RAM eviction when only `FreeMem` is present.
+
+Includes all features and fixes from **0.4.1** (host `loadavg`-aware Slurm
+lease `CPU free` accounting and broker launch concurrency guard) and **0.4.0**.
+See the
+[account panel guide](https://github.com/erzhu419/scheduleurm/blob/v0.4.2/packaging/README.md#optional-account-panel)
 or the
-[Windows guide in Chinese](https://github.com/erzhu419/scheduleurm/blob/v0.4.1/packaging/windows/README.md#可选账号面板).
+[Windows guide in Chinese](https://github.com/erzhu419/scheduleurm/blob/v0.4.2/packaging/windows/README.md#可选账号面板).
 
 ## Install / Upgrade (Linux & WSL)
 
 ```bash
 python3 -m venv ~/.venvs/scheduleurm
 ~/.venvs/scheduleurm/bin/python -m pip install --upgrade \
-  'scheduleurm[mcp,tui] @ https://github.com/erzhu419/scheduleurm/releases/download/v0.4.1/scheduleurm-0.4.1-py3-none-any.whl'
+  'scheduleurm[mcp,tui] @ https://github.com/erzhu419/scheduleurm/releases/download/v0.4.2/scheduleurm-0.4.2-py3-none-any.whl'
 ~/.venvs/scheduleurm/bin/scheduleurm --version
 ```
 
 ## Install / Upgrade (Windows 10/11 x64)
 
-1. Download `Scheduleurm-0.4.1-Windows-x64.zip` from the assets below and
+1. Download `Scheduleurm-0.4.2-Windows-x64.zip` from the assets below and
    **extract the full ZIP**.
 2. If upgrading from an older Windows bundle, stop any running
    `start-watcher.cmd`, `open-tui.cmd`, or MCP server first.

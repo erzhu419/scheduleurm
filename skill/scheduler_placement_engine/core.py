@@ -10,6 +10,7 @@ from scheduler_cpu.lease_capacity import (
     gpu_admission_budget, gpu_lease_block_reason, gpu_lease_slots,
     gpu_task_count as card_task_count, unavailable_lease_reason,
 )
+from scheduler_node.gates import node_is_gpu_server
 
 
 @dataclass(frozen=True)
@@ -295,11 +296,16 @@ def pick_placement(task, nodes, runtime: PlacementRuntime, extra_allowed_nodes=N
             node_info = runtime.nodes_by_name.get(n["name"], {})
             cpu_labor_bonus = -1 if node_info.get("cpu_labor_node") else 0
             fallback_penalty = 2 if cpu_fallback and not cpu_only else 0
+            # Pure-CPU work must exhaust eligible CPU-only servers before
+            # spilling onto GPU servers (unless explicitly pinned to one).
+            gpu_server_penalty = (
+                1 if (cpu_only and node_is_gpu_server(n, node_info)) else 0
+            )
             rt = runtime.candidate_runtime_seconds(task, n["name"], None)
             rt_unknown = 1 if rt <= 0 else 0
             # Equal QoS ceilings can hide very different host loads.
             lease_load = float(n.get("loadavg") or 0) / total_cpu if n.get("slurm_lease_active") else 0
-            score = (fallback_penalty, post_cpu_pressure, cpu_labor_bonus,
+            score = (fallback_penalty, gpu_server_penalty, post_cpu_pressure, cpu_labor_bonus,
                      -score_free_cpu, staging_penalty, rt_unknown, rt, lease_load, -n["free_ram_mb"])
             out.append((score, n["name"], None))
         else:
@@ -462,6 +468,16 @@ def build_no_fit_reason(
         if not soft_require_pool and require and require != name:
             reasons.append(f"{name}=require!={require}")
             continue
+        if node_info.get("only_when_targeted"):
+            targeted = (
+                require == name
+                or prefer == name
+                or name in (task.get("allowed_nodes") or [])
+                or name in soft_require_pool
+            )
+            if not targeted:
+                reasons.append(f"{name}=only-when-targeted")
+                continue
         node_evict_cooldown = runtime.evict_node_cooldown_block_reason(task, name, node_state=n)
         if node_evict_cooldown:
             reasons.append(f"{name}={node_evict_cooldown}")

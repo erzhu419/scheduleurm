@@ -241,3 +241,36 @@ def test_cmd_why_reports_campaign_reserved_node_for_foreign_task(tmp_path, capsy
         for line in out.splitlines()
     )
     assert "gpu_b : FITS" not in out
+
+
+def test_explain_node_fit_marks_gpu_server_fallback_and_only_when_targeted():
+    deps = _deps(node_configs={
+        "node001": {"max_vram_per_task": 0, "capabilities": ["cpu"]},
+        "gpu_b": {"max_vram_per_task": None, "capabilities": ["cpu", "cuda"]},
+        "special": {"only_when_targeted": True, "max_vram_per_task": 0},
+    })
+    task = {"id": "tcpu", "est_vram_mb": 0}
+    cpu_fit = why.explain_node_fit(
+        task, {"name": "node001", "alive": True, "free_cpu": 16, "free_ram_mb": 32000, "gpus": []},
+        deps=deps,
+    )
+    gpu_fit = why.explain_node_fit(
+        task, {"name": "gpu_b", "alive": True, "free_cpu": 12, "free_ram_mb": 32000,
+               "gpus": [{"idx": 0}]},
+        deps=deps,
+    )
+    pinned_gpu_fit = why.explain_node_fit(
+        dict(task, require_node="gpu_b"),
+        {"name": "gpu_b", "alive": True, "free_cpu": 12, "free_ram_mb": 32000,
+         "gpus": [{"idx": 0}]},
+        deps=deps,
+    )
+    targeted_fit = why.explain_node_fit(
+        task, {"name": "special", "alive": True, "free_cpu": 16, "free_ram_mb": 32000, "gpus": []},
+        deps=deps,
+    )
+
+    assert "FITS (CPU-only)" in cpu_fit and "GPU-server fallback only" not in cpu_fit
+    assert "FITS (CPU-only)" in gpu_fit and "GPU-server fallback only" in gpu_fit
+    assert "FITS (CPU-only)" in pinned_gpu_fit and "GPU-server fallback only" not in pinned_gpu_fit
+    assert "only-when-targeted" in targeted_fit

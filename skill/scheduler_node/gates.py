@@ -33,6 +33,47 @@ class NodeResourceGateDeps:
     local_gpu_host_cpu_block_pct: int
 
 
+GPU_SERVER_CAPABILITIES = frozenset({
+    "cuda", "torch_cuda", "jax_cuda", "gpu", "rocm",
+})
+
+
+def node_is_gpu_server(
+    node_state: Optional[dict],
+    node_info: Optional[dict],
+) -> bool:
+    """Return True when a node provides GPU capacity rather than being CPU-only."""
+    info = node_info or {}
+    state = node_state or {}
+    if info.get("max_vram_per_task") == 0:
+        return False
+    if info.get("slurm_lease_gpus_enabled"):
+        return True
+    try:
+        if int(state.get("slurm_total_gpus") or 0) > 0:
+            return True
+    except (TypeError, ValueError):
+        pass
+    if state.get("gpus"):
+        return True
+    caps = {
+        str(cap).strip().lower()
+        for cap in (info.get("capabilities") or [])
+        if str(cap).strip()
+    }
+    return bool(caps & GPU_SERVER_CAPABILITIES)
+
+
+def slurm_freemem_cold_start_deferred(node_state: Optional[dict]) -> bool:
+    """True when a cold Slurm <20.11 node only has FreeMem (MemFree, excluding cache)."""
+    state = node_state or {}
+    return bool(
+        state.get("slurm_lease_active")
+        and state.get("slurm_freemem_excludes_cache")
+        and state.get("free_ram_source") == "slurm_freemem"
+    )
+
+
 def task_required_gpu_idx(task: dict) -> Optional[int]:
     raw = task.get("require_gpu_idx")
     if raw is None or raw == "":
@@ -542,6 +583,16 @@ def node_resources_ok(task: dict, node_state: dict, node_info: dict,
     needed_ram = task.get("ram_mb", deps.default_ram_mb)
     headroom = deps.node_ram_headroom_mb(node_state, node_info)
     if node_state.get("free_ram_mb", 0) - needed_ram < headroom:
+        total_ram = int(node_state.get("total_ram_mb") or node_info.get("ram_mb") or 0)
+        if (
+            slurm_freemem_cold_start_deferred(node_state)
+            and total_ram > 0
+            and total_ram - needed_ram >= headroom
+        ):
+            # Slurm <20.11 scontrol FreeMem reports Linux MemFree without
+            # reclaimable page/slab cache. Defer exact MemAvailable admission
+            # to the lease broker once the compute-node agent heartbeat is live.
+            return True, "ok"
         return False, f"ram: need {needed_ram}MB, free {node_state.get('free_ram_mb', 0)}MB (headroom {headroom}MB)"
     return True, "ok"
 

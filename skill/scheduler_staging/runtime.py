@@ -290,15 +290,40 @@ def build_staging_runtime_exports(namespace: Mapping[str, Any]) -> dict[str, Any
                 _coord_root(), cache_key, now=_now
             )
 
+    def _mark_migration_task_staged(task_id: str, target_node: str) -> None:
+        key = (task_id, target_node)
+        _STAGED_TASKS[key] = _now()
+        try:
+            mark_persistent_staging_success(
+                _coord_root(),
+                ("migrated_task", str(task_id), str(target_node)),
+                now=_now,
+            )
+        except Exception:
+            pass
+
     def _can_migrate_to(task: dict, target_node: str, timeout_s: int = 5) -> bool:
         del timeout_s
-        return _can_migrate_to_impl(
+        if _can_migrate_to_impl(
             task,
             target_node,
             staged_tasks=_STAGED_TASKS,
             staging_ttl_s=_ns(namespace, "STAGING_TTL_S"),
             now=_now,
-        )
+        ):
+            return True
+        task_id = task.get("id")
+        if not task_id or not target_node:
+            return False
+        if persistent_staging_marker_hit(
+            _coord_root(),
+            ("migrated_task", str(task_id), str(target_node)),
+            ttl_s=_ns(namespace, "STAGING_TTL_S"),
+            now=_now,
+        ):
+            _STAGED_TASKS[(task_id, target_node)] = _now()
+            return True
+        return False
 
     return {
         "_STAGING_CACHE": _STAGING_CACHE,
@@ -322,5 +347,6 @@ def build_staging_runtime_exports(namespace: Mapping[str, Any]) -> dict[str, Any
         "_mark_launch_stage_success": _mark_launch_stage_success,
         "_mark_launch_stage_cap_exceeded": _mark_launch_stage_cap_exceeded,
         "_mark_staging_cache_success": _mark_staging_cache_success,
+        "_mark_migration_task_staged": _mark_migration_task_staged,
         "_can_migrate_to": _can_migrate_to,
     }

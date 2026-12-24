@@ -257,3 +257,134 @@ def test_migration_excludes_measurement_reserved_source_and_target():
         deps=_deps(can_migrate={("move", "free")}),
     ) == []
     assert state["tasks"][0]["preferred_node"] == "loaded"
+
+
+def test_gpu_migration_skips_monitor_only_and_cpu_only_nodes_and_evaluates_non_max_source():
+    state = {
+        "tasks": [
+            _task(
+                "gpu_job",
+                preferred_node="gpu-c",
+                est_vram_mb=3500,
+                project="sim-work",
+                eta_seconds=900,
+            ),
+        ]
+    }
+    nodes = [
+        {"name": "hpc-login", "alive": True, "gpus": []},
+        {"name": "cpu-04", "alive": True, "gpus": []},
+        {"name": "gpu-a", "alive": True, "gpus": [{"idx": 0}]},
+        {"name": "gpu-c", "alive": True, "gpus": [{"idx": 0}]},
+        {"name": "gpu-b", "alive": True, "gpus": [{"idx": 0}]},
+    ]
+    node_configs = {
+        "hpc-login": {"monitor_only": True, "only_when_targeted": True},
+        "cpu-04": {"max_vram_per_task": 0},
+        "gpu-a": {"max_vram_per_task": None},
+        "gpu-c": {"max_vram_per_task": None},
+        "gpu-b": {"max_vram_per_task": None},
+    }
+    deps = MigrationPolicyDeps(
+        compute_node_load_seconds=lambda _s: {
+            "hpc-login": 0,
+            "cpu-04": 0,
+            "gpu-a": 100000,
+            "gpu-c": 7200,
+            "gpu-b": 0,
+        },
+        blocked_nodes_for_task=lambda _t: set(),
+        launch_failed_nodes_for_task=lambda _t: set(),
+        staging_recently_failed=lambda _tid, _tgt: False,
+        can_migrate_to=lambda task, target: (task["id"], target) == ("gpu_job", "gpu-b"),
+        migration_free_threshold_s=600,
+        migration_load_ratio=2.0,
+        migration_min_source_load_s=600,
+        migration_min_task_eta_s=300,
+        migration_cooldown_s=1800,
+        migration_max_per_dispatch=1,
+        now=lambda: 1000.0,
+        node_configs=node_configs,
+    )
+
+    planned = identify_migration_candidates(state, nodes, deps=deps)
+    assert [(t["id"], target) for t, target in planned] == [("gpu_job", "gpu-b")]
+    assert consider_migration(state, nodes, deps=deps) == ["gpu_job"]
+    assert state["tasks"][0]["preferred_node"] == "gpu-b"
+    assert state["tasks"][0]["staged_node"] == "gpu-b"
+
+
+def test_multi_gpu_idle_card_qualifies_despite_high_sibling_card_eta_load():
+    state = {
+        "tasks": [
+            _task(
+                "gpu_job",
+                preferred_node="gpu-c",
+                est_vram_mb=3500,
+                eta_seconds=900,
+            ),
+        ]
+    }
+    nodes = [
+        {
+            "name": "gpu-c",
+            "alive": True,
+            "gpus": [
+                {"idx": 0, "free_mb": 1200, "used_mb": 6800, "total_mb": 8192},
+                {"idx": 1, "free_mb": 1200, "used_mb": 6800, "total_mb": 8192},
+            ],
+        },
+        {
+            "name": "gpu-b",
+            "alive": True,
+            "gpus": [
+                {"idx": 0, "free_mb": 5000, "used_mb": 7000, "total_mb": 12288},
+                {"idx": 1, "free_mb": 11700, "used_mb": 20, "total_mb": 12288},
+            ],
+        },
+    ]
+
+    def fake_pick_placement(task, search_nodes):
+        node = search_nodes[0]
+        for gpu in node.get("gpus") or []:
+            if gpu.get("free_mb", 0) >= int(task.get("est_vram_mb") or 0) + 500 and gpu.get("used_mb", 0) < 200:
+                return (node["name"], gpu["idx"])
+        return None
+
+    deps = MigrationPolicyDeps(
+        compute_node_load_seconds=lambda _s: {"gpu-c": 7200, "gpu-b": 22320},
+        blocked_nodes_for_task=lambda _t: set(),
+        launch_failed_nodes_for_task=lambda _t: set(),
+        staging_recently_failed=lambda _tid, _tgt: False,
+        can_migrate_to=lambda task, target: (task["id"], target) == ("gpu_job", "gpu-b"),
+        migration_free_threshold_s=600,
+        migration_load_ratio=2.0,
+        migration_min_source_load_s=600,
+        migration_min_task_eta_s=300,
+        migration_cooldown_s=1800,
+        migration_max_per_dispatch=1,
+        now=lambda: 1000.0,
+        node_configs={"gpu-c": {}, "gpu-b": {}},
+        pick_placement=fake_pick_placement,
+        estimate_node_fit_wait_seconds=lambda _t, _n, _s: 7200,
+    )
+
+    planned = identify_migration_candidates(state, nodes, deps=deps)
+    assert [(t["id"], target) for t, target in planned] == [("gpu_job", "gpu-b")]
+    assert consider_migration(state, nodes, deps=deps) == ["gpu_job"]
+    assert "immediate-slot" in state["tasks"][0]["last_block_reason"]
+
+
+def test_identify_falls_back_to_second_target_when_first_failed_staging():
+    state = {"tasks": [_task("job", preferred_node="loaded", eta_seconds=900)]}
+    nodes = [
+        {"name": "loaded", "alive": True},
+        {"name": "free_a", "alive": True},
+        {"name": "free_b", "alive": True},
+    ]
+    deps = _deps(
+        loads={"loaded": 5000, "free_a": 0, "free_b": 100},
+        staging_failed={("job", "free_a")},
+    )
+    planned = identify_migration_candidates(state, nodes, deps=deps)
+    assert [(t["id"], target) for t, target in planned] == [("job", "free_b")]

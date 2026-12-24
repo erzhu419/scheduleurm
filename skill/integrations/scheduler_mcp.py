@@ -70,6 +70,7 @@ def submit_task(
     cpu_cores: Optional[int] = None,
     require_node: Optional[str] = None,
     preferred_node: Optional[str] = None,
+    allowed_nodes: Optional[list[str]] = None,
     ckpt_dir: Optional[str] = None,
     resume_flag: Optional[str] = None,
     result_dir: Optional[str] = None,
@@ -106,6 +107,15 @@ def submit_task(
     Resource hints (vram_mb/ram_mb/cpu_cores): pass 0 to let the scheduler use sig history
     or DEFAULT (512MB vram, 4096MB ram, 1 cpu). Pass an explicit number when you have a
     specific reason. CPU-only tasks must use vram_mb=0.
+
+    Node targeting & auto-migration:
+      - Prefer `preferred_node` + `allowed_nodes` (e.g. `preferred_node="gpu-a"`,
+        `allowed_nodes=["gpu-a", "gpu-b"]`) whenever a task can run across multiple
+        nodes. When `preferred_node` is full, the scheduler spills or auto-migrates
+        the task (staging cwd/ckpt/env) to an idle slot in `allowed_nodes`.
+      - Use `require_node` ONLY as a hard lock when the task strictly cannot run on any
+        other node (e.g. node-local dataset or output shard that must land on that host's
+        disk); `require_node` intentionally disables automatic migration and spillover.
 
     Resume flow: pass `ckpt_dir` (absolute path on target node) + `resume_flag` (e.g.
     '--resume_from') and the scheduler will inject the latest ckpt on every relaunch.
@@ -177,6 +187,9 @@ def submit_task(
     if cpu_cores is not None:  args += ["--cpu", str(cpu_cores)]
     if require_node:   args += ["--require-node", require_node]
     if preferred_node: args += ["--preferred-node", preferred_node]
+    if allowed_nodes:
+        for node_name in allowed_nodes:
+            args += ["--allowed-node", str(node_name)]
     if ckpt_dir:       args += ["--ckpt-dir", ckpt_dir]
     if resume_flag:    args += [f"--resume-flag={resume_flag}"]
     if result_dir:     args += ["--result-dir", result_dir]

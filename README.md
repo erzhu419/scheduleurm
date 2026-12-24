@@ -56,7 +56,7 @@ Configure your cluster in `~/.claude/scheduler/nodes.json`, outside the reposito
 
 Requires: Python 3.10+, `nvidia-smi` on each GPU node, passwordless SSH for remotes, optional `systemd --user` for the watcher daemon.
 
-### Package / Release (`v0.4.6`)
+### Package / Release (`v0.4.7`)
 
 #### Linux / WSL (Python 3.10+)
 
@@ -65,7 +65,7 @@ Fresh install:
 ```bash
 python3 -m venv ~/.venvs/scheduleurm
 ~/.venvs/scheduleurm/bin/python -m pip install \
-  'scheduleurm[mcp,tui] @ https://github.com/erzhu419/scheduleurm/releases/download/v0.4.6/scheduleurm-0.4.6-py3-none-any.whl'
+  'scheduleurm[mcp,tui] @ https://github.com/erzhu419/scheduleurm/releases/download/v0.4.7/scheduleurm-0.4.7-py3-none-any.whl'
 ~/.venvs/scheduleurm/bin/scheduleurm --version
 ```
 
@@ -73,7 +73,7 @@ Upgrade an existing wheel install:
 
 ```bash
 ~/.venvs/scheduleurm/bin/python -m pip install --upgrade \
-  'scheduleurm[mcp,tui] @ https://github.com/erzhu419/scheduleurm/releases/download/v0.4.6/scheduleurm-0.4.6-py3-none-any.whl'
+  'scheduleurm[mcp,tui] @ https://github.com/erzhu419/scheduleurm/releases/download/v0.4.7/scheduleurm-0.4.7-py3-none-any.whl'
 ~/.venvs/scheduleurm/bin/scheduleurm --version
 # Restart your watcher so it loads the new version:
 systemctl --user restart scheduler   # or restart your manual `scheduleurm watch` process
@@ -87,7 +87,7 @@ systemctl --user restart scheduler   # or restart your manual `scheduleurm watch
 
 #### Windows 10/11 x64 (Portable ZIP Bundle — Fresh Install & In-Place Upgrade)
 
-1. Download `Scheduleurm-0.4.6-Windows-x64.zip` from
+1. Download `Scheduleurm-0.4.7-Windows-x64.zip` from
    [Releases](https://github.com/erzhu419/scheduleurm/releases) and **extract the
    entire ZIP** (do not run from inside the Explorer ZIP preview).
 2. **If upgrading** from an older Windows bundle (e.g. `0.1.0-win.4` or `0.2.0`), stop any

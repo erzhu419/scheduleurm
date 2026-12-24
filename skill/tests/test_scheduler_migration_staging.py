@@ -192,7 +192,7 @@ def test_cwd_cache_hit_skips_rsync_but_still_checks_env():
     assert any(node == "tgt" and "test -x /abs/python" in cmd for node, cmd, _ in run_on_calls)
 
 
-def test_cwd_cap_and_remote_to_remote_reject_before_rsync():
+def test_cwd_cap_and_remote_to_remote_spool_relay(tmp_path):
     subprocess_calls = []
     big = 4096
 
@@ -207,15 +207,91 @@ def test_cwd_cap_and_remote_to_remote_reject_before_rsync():
     assert f"cwd /work is {big}MB > max 2048MB" in msg
     assert subprocess_calls == []
 
+    success_marks = []
+    deps_r2r = MigrationStagingDeps(
+        node_configs={"src_remote": {"host": "srcbox"}, "tgt_remote": {"host": "tgtbox"}},
+        migration_max_cwd_size_mb=2048,
+        staging_cache_hit=lambda _key: False,
+        mark_staging_success=lambda key: success_marks.append(key),
+        remote_path_for_node=lambda _node, path: path,
+        rsync_path_for_node=lambda node, path: f"{node}:{path}",
+        rsync_shell_for_pair=lambda source, target: f"shell-{source}-{target}",
+        run_on=lambda node, cmd, **kwargs: (0, "10\n", "") if "du -sm" in cmd else (0, "", ""),
+        apply_node_cmd_rewrites=lambda _node, cmd: cmd,
+        run_subprocess=lambda args, **kwargs: subprocess_calls.append(list(args)) or _RunResult(),
+        ssh_rsync_shell_for_node=lambda node: f"ssh-{node}",
+        relay_spool_root=str(tmp_path / "spool"),
+    )
     ok, msg = migration_stage.stage_for_migration(
-        _task(preferred_node="src_remote"),
+        _task(preferred_node="src_remote", cmd="python train.py"),
         "tgt_remote",
         max_ckpt_mb=2048,
-        deps=_deps(subprocess_calls=subprocess_calls),
+        deps=deps_r2r,
     )
 
+    assert ok is True
+    assert msg == "staged (cwd)"
+    assert len(subprocess_calls) == 2
+    assert "src_remote:/work/" in subprocess_calls[0]
+    assert "tgt_remote:/work/" in subprocess_calls[1]
+    assert success_marks == [("src_remote", "tgt_remote", "/work")]
+
+
+def test_shared_workspace_fast_path_skips_rsync_for_cwd_and_ckpt():
+    subprocess_calls = []
+    success_marks = []
+    nodes = {
+        "node001": {"host": "hpc", "shared_workspace_group": "hpc-nfs"},
+        "node007": {"host": "hpc", "shared_workspace_group": "hpc-nfs"},
+    }
+    ok, msg = migration_stage.stage_for_migration(
+        _task(preferred_node="node001", ckpt_dir="/ckpt", cmd="python train.py"),
+        "node007",
+        max_ckpt_mb=2048,
+        deps=_deps(
+            nodes=nodes,
+            success_marks=success_marks,
+            subprocess_calls=subprocess_calls,
+        ),
+    )
+    assert ok is True
+    assert msg == "staged (cwd + ckpt)"
+    assert subprocess_calls == []
+    assert success_marks == [("node001", "node007", "/work"), ("node001", "node007", "/ckpt")]
+
+
+def test_env_staging_verifies_worker_python_external_script_and_rewrites():
+    checked_cmds = []
+
+    def run_on(node, cmd, **kwargs):
+        checked_cmds.append((node, cmd))
+        if "test -x /mnt/data/worker/python3" in cmd:
+            return 0, "", ""
+        if "test -r /mnt/data/launcher.py" in cmd:
+            return 1, "", ""
+        return 0, "", ""
+
+    deps = MigrationStagingDeps(
+        node_configs={"src": {"host": None}, "tgt": {"host": "tgtbox"}},
+        migration_max_cwd_size_mb=2048,
+        staging_cache_hit=lambda key: key == ("src", "tgt", "/work"),
+        mark_staging_success=lambda _key: None,
+        remote_path_for_node=lambda _node, path: path,
+        rsync_path_for_node=lambda node, path: f"{node}:{path}",
+        rsync_shell_for_pair=lambda _s, _t: None,
+        run_on=run_on,
+        apply_node_cmd_rewrites=lambda _node, cmd: cmd.replace("/home/carla", "/mnt/data"),
+        rewrite_command_paths_for_node=lambda _node, cmd: cmd,
+    )
+    ok, msg = migration_stage.stage_for_migration(
+        _task(cmd="python3 /home/carla/launcher.py --worker-python /home/carla/worker/python3"),
+        "tgt",
+        max_ckpt_mb=2048,
+        deps=deps,
+    )
     assert ok is False
-    assert "cwd rsync remote→remote not yet supported" in msg
+    assert "entry script /mnt/data/launcher.py missing on tgt" in msg
+    assert any("test -x /mnt/data/worker/python3" in c for _, c in checked_cmds)
 
 
 def test_checkpoint_absent_is_first_launch_and_du_failure_is_fail_closed():
@@ -361,7 +437,8 @@ def run(check, _sch):
         test_cwd_cache_miss_always_rsyncs_and_marks_cache,
         test_unsafe_cwd_is_rejected_even_if_old_cache_marker_exists,
         test_cwd_cache_hit_skips_rsync_but_still_checks_env,
-        test_cwd_cap_and_remote_to_remote_reject_before_rsync,
+        test_shared_workspace_fast_path_skips_rsync_for_cwd_and_ckpt,
+        test_env_staging_verifies_worker_python_external_script_and_rewrites,
         test_checkpoint_absent_is_first_launch_and_du_failure_is_fail_closed,
         test_checkpoint_cap_happy_path_and_empty_target_verification,
         test_env_missing_and_rsync_failure_messages_match_legacy,

@@ -31,10 +31,12 @@ from .broker_script import LEASE_BROKER_SHA256, LEASE_BROKER_SOURCE
 try:
     from scheduler_cpu.capacity import reserved_cpu_slots_for_task
     from scheduler_cpu.lease_capacity import gpu_lease_slots
+    from scheduler_node.gates import task_user_thread_policy
     from scheduler_transport.budget import TransportBusy
 except ModuleNotFoundError:
     from ..scheduler_cpu.capacity import reserved_cpu_slots_for_task
     from ..scheduler_cpu.lease_capacity import gpu_lease_slots
+    from ..scheduler_node.gates import task_user_thread_policy
     from ..scheduler_transport.budget import TransportBusy
 
 
@@ -804,6 +806,7 @@ class SlurmLeaseBackend:
         if (0 < est_vram <= int(info.get("small_vram_task_threshold_mb") or 0)
                 and info.get("small_vram_max_tasks_per_gpu") is not None):
             gpu_cap = int(info["small_vram_max_tasks_per_gpu"])
+        thread_min_free, thread_max_frac, thread_reserve = task_user_thread_policy(task, info)
         selected_card = next((g for g in ((node_state or {}).get("gpus") or [])
                               if g.get("idx") == target_gpu_idx), {})
         broker_payload = {
@@ -833,8 +836,10 @@ class SlurmLeaseBackend:
             "gpu_phase_peer_mb": int(task.get("gpu_phase_peer_mb") or 0),
             "vram_margin_mb": deps.vram_margin_mb,
             "gpu_util_limit": info.get("gpu_util_saturation_pct"),
-            "min_free_user_threads": int(info.get("min_free_user_threads_for_gpu_task") or 0),
-            "max_user_thread_fraction": float(info.get("max_user_thread_fraction_for_gpu_task") or 0),
+            "min_free_user_threads": thread_min_free,
+            "max_user_thread_fraction": thread_max_frac,
+            "launch_user_thread_reserve": thread_reserve,
+            "default_user_thread_limit": int(info.get("default_user_thread_limit") or 0),
             "nvidia_smi": cfg["nvidia_smi_path"],
             "nvidia_ld_path": cfg["nvidia_ld_path"],
             "qos": cfg["qos"],

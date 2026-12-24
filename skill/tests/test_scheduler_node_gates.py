@@ -577,3 +577,88 @@ def test_node_resources_ok_reports_primary_resource_gates():
     )
     assert not ok
     assert "headroom 2048" in why
+
+
+def test_general_cpu_thread_pressure_gate_and_heavy_cpu_reserve():
+    deps = NodeResourceGateDeps(
+        default_cpu_cores=1,
+        default_ram_mb=4096,
+        hard_rule_bypassed=lambda *args, **kwargs: False,
+        ignore_cpu_for_server_gpu_task=lambda task, node_state, node_info: False,
+        task_is_gpu_capacity_task=lambda task: int(task.get("est_vram_mb") or 0) > 0,
+        node_ram_headroom_mb=lambda node_state, node_info: int((node_info or {}).get("ram_headroom_mb") or 0),
+        local_gpu_host_cpu_block_pct=90,
+    )
+    node_info = {
+        "default_user_thread_limit": 4096,
+        "min_free_user_threads_for_cpu_task": 512,
+        "min_free_user_threads_for_heavy_cpu_task": 600,
+        "max_user_thread_fraction_for_cpu_task": 0.85,
+        "cpu_launch_user_thread_reserve": 16,
+        "heavy_cpu_launch_user_thread_reserve": 420,
+    }
+    sim_task = {
+        "est_vram_mb": 0,
+        "cpu_cores": 4,
+        "ram_mb": 4096,
+        "cmd": "/work/sim/run_carla_hpc_cpu.sh --roots 0",
+    }
+    assert node_gates.task_user_thread_policy(sim_task, node_info) == (600, 0.85, 420)
+    assert node_gates.task_user_thread_policy(
+        {"est_vram_mb": 0, "cpu_cores": 1, "cmd": "python ordinary.py"},
+        node_info,
+    ) == (512, 0.85, 16)
+
+    ok, why = node_resources_ok(
+        sim_task,
+        {
+            "name": "node004",
+            "free_cpu": 40,
+            "total_cpu": 96,
+            "free_ram_mb": 100000,
+            "running_count": 10,
+            "slurm_lease_active": True,
+            "slurm_lease_count": 3,
+            "user_threads": 3520,
+            "user_thread_limit": 4096,
+        },
+        node_info,
+        deps=deps,
+    )
+    assert not ok
+    assert why.startswith("user thread pressure")
+
+    ok, why = node_resources_ok(
+        sim_task,
+        {
+            "name": "node004",
+            "free_cpu": 40,
+            "total_cpu": 96,
+            "free_ram_mb": 100000,
+            "running_count": 10,
+            "slurm_lease_active": True,
+            "slurm_lease_count": 3,
+            "user_threads": None,
+            "user_thread_limit": 4096,
+        },
+        node_info,
+        deps=deps,
+    )
+    assert not ok
+    assert "probe missing user_threads on active lease" in why
+
+    ok, why = node_resources_ok(
+        sim_task,
+        {
+            "name": "node004",
+            "free_cpu": 95,
+            "total_cpu": 96,
+            "free_ram_mb": 100000,
+            "running_count": 0,
+            "slurm_lease_active": True,
+            "slurm_lease_count": 0,
+        },
+        node_info,
+        deps=deps,
+    )
+    assert ok, why

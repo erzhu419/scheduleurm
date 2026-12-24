@@ -46,7 +46,7 @@ def stage_for_migration(
     if source_node and source_node == target_node:
         return True, "source==target; nothing to stage"
 
-    ok, msg = _stage_cwd(source_node, target_node, cwd, deps=deps)
+    ok, msg = _stage_cwd(source_node, target_node, cwd, deps=deps, task=task)
     if not ok:
         return False, msg
 

@@ -58,7 +58,10 @@ def stage_migration_candidates_outside_lock(
         try:
             ok, msg = deps.stage_for_migration(task_snapshot, target)
             if ok:
-                deps.staged_tasks[cache_key] = deps.now()
+                if deps.mark_task_staged is not None:
+                    deps.mark_task_staged(task_snapshot["id"], target)
+                else:
+                    deps.staged_tasks[cache_key] = deps.now()
                 continue
             deps.record_staging_failure(task_snapshot["id"], target)
             try:

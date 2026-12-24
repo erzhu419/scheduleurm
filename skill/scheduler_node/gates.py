@@ -309,25 +309,58 @@ def launch_failed_nodes_for_task(
     return set()
 
 
+def task_is_thread_heavy_cpu(task: dict) -> bool:
+    """True for CPU workloads known to spawn hundreds of threads per instance (CARLA/JVM)."""
+    if int((task or {}).get("est_vram_mb") or 0) > 0:
+        return False
+    text = task_capability_text(task)
+    return any(
+        marker in text
+        for marker in (
+            "carlaue4",
+            "run_carla",
+            "carla_hpc_cpu",
+            "matsim",
+            "/jdk-",
+        )
+    )
+
+
+def task_user_thread_policy(task: dict, node_info: Optional[dict]) -> tuple[int, float, int]:
+    """Return (min_free_threads, max_fraction, launch_reserve) for task on node_info."""
+    node_info = node_info or {}
+    is_gpu = int((task or {}).get("est_vram_mb") or 0) > 0
+    if is_gpu:
+        min_free = int(node_info.get("min_free_user_threads_for_gpu_task") or 0)
+        max_frac = float(node_info.get("max_user_thread_fraction_for_gpu_task") or 0.0)
+        reserve = max(0, int(node_info.get("gpu_launch_user_thread_reserve") or 0))
+        return min_free, max_frac, reserve
+    cpu_min_free = int(node_info.get("min_free_user_threads_for_cpu_task") or 0)
+    cpu_max_frac = float(node_info.get("max_user_thread_fraction_for_cpu_task") or 0.0)
+    cpu_reserve = max(0, int(node_info.get("cpu_launch_user_thread_reserve") or 0))
+    if task_is_thread_heavy_jax_cpu(task):
+        jax_min_free = int(node_info.get("min_free_user_threads_for_jax_cpu_task") or 0)
+        jax_max_frac = float(node_info.get("max_user_thread_fraction_for_jax_cpu_task") or 0.0)
+        jax_reserve = max(0, int(node_info.get("jax_cpu_launch_user_thread_reserve") or 0))
+        min_free = max(cpu_min_free, jax_min_free)
+        max_frac = min(x for x in (cpu_max_frac, jax_max_frac) if x > 0.0) if (cpu_max_frac > 0.0 or jax_max_frac > 0.0) else 0.0
+        reserve = max(cpu_reserve, jax_reserve)
+        return min_free, max_frac, reserve
+    if task_is_thread_heavy_cpu(task):
+        heavy_min_free = int(node_info.get("min_free_user_threads_for_heavy_cpu_task") or 0)
+        heavy_reserve = max(0, int(node_info.get("heavy_cpu_launch_user_thread_reserve") or 0))
+        return max(cpu_min_free, heavy_min_free), cpu_max_frac, max(cpu_reserve, heavy_reserve)
+    return cpu_min_free, cpu_max_frac, cpu_reserve
+
+
 def node_thread_pressure_block_reason(task: dict, node_state: Optional[dict],
                                       node_info: Optional[dict]) -> str:
-    """Block new GPU launches when a shared node is near its process/thread cap."""
+    """Block new launches when a shared node is near its process/thread cap."""
     node_info = node_info or {}
     node_state = node_state or {}
     is_gpu = int(task.get("est_vram_mb") or 0) > 0
     is_jax_cpu = task_is_thread_heavy_jax_cpu(task)
-    if is_gpu:
-        min_free = int(
-            node_info.get("min_free_user_threads_for_gpu_task") or 0)
-        max_frac = float(
-            node_info.get("max_user_thread_fraction_for_gpu_task") or 0.0)
-    elif is_jax_cpu:
-        min_free = int(
-            node_info.get("min_free_user_threads_for_jax_cpu_task") or 0)
-        max_frac = float(
-            node_info.get("max_user_thread_fraction_for_jax_cpu_task") or 0.0)
-    else:
-        return ""
+    min_free, max_frac, _reserve = task_user_thread_policy(task, node_info)
     if min_free <= 0 and max_frac <= 0:
         return ""
     used = node_numeric(node_state, "user_threads")
@@ -340,7 +373,17 @@ def node_thread_pressure_block_reason(task: dict, node_state: Optional[dict],
                 and (node_state.get("slurm_expandable_gpus", 0) > 0
                      or any(g.get("batch_parent") for g in node_state.get("gpus") or []))):
             return ""
-        return "user thread pressure: probe missing user_threads/user_thread_limit"
+        if is_gpu or is_jax_cpu:
+            return "user thread pressure: probe missing user_threads/user_thread_limit"
+        # General CPU thread guard: fail closed when an active lease heartbeat is
+        # present yet user_threads failed to report (classic RLIMIT_NPROC symptom),
+        # while allowing genuinely cold nodes (0 leases) and unit tests without probe data.
+        if (node_state.get("slurm_lease_active")
+                and int(node_state.get("slurm_lease_count") or 0) > 0
+                and limit is not None
+                and int(limit) > 0):
+            return "user thread pressure: probe missing user_threads on active lease"
+        return ""
     used = int(used)
     limit = int(limit)
     if limit <= 0:

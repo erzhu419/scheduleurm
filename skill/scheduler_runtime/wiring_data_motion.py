@@ -85,8 +85,6 @@ def build_launch_cwd_staging_deps(namespace: Mapping[str, Any]) -> LaunchCwdStag
         rsync_path_for_node=_ns(namespace, "_rsync_path_for_node"),
         ssh_rsync_shell_for_node=_ns(namespace, "_ssh_rsync_shell_for_node"),
         relay_ssh_target_for_node=_ns(namespace, "_relay_ssh_target_for_node"),
-        ssh_base_args=_ns(namespace, "_ssh_base_args"),
-        remote_bash_command_for_node=_ns(namespace, "_remote_bash_command_for_node"),
         run_control_subprocess=_ns(namespace, "_run_control_subprocess"),
     )
 
@@ -129,6 +127,8 @@ def build_migration_staging_deps(namespace: Mapping[str, Any]) -> MigrationStagi
         run_on=_ns(namespace, "run_on"),
         apply_node_cmd_rewrites=_ns(namespace, "_apply_node_cmd_rewrites"),
         run_subprocess=_ns(namespace, "_run_control_subprocess"),
+        ssh_rsync_shell_for_node=_ns(namespace, "_ssh_rsync_shell_for_node"),
+        rewrite_command_paths_for_node=_ns(namespace, "_rewrite_command_paths_for_node"),
     )
 
 
@@ -189,6 +189,9 @@ def build_migration_policy_deps(namespace: Mapping[str, Any]) -> MigrationPolicy
         migration_cooldown_s=_ns(namespace, "MIGRATION_COOLDOWN_S"),
         migration_max_per_dispatch=_ns(namespace, "MIGRATION_MAX_PER_DISPATCH"),
         now=time_mod.time,
+        node_configs=_ns(namespace, "NODES"),
+        pick_placement=_ns(namespace, "pick_placement"),
+        estimate_node_fit_wait_seconds=_ns(namespace, "_estimate_node_fit_wait_seconds"),
     )
 
 

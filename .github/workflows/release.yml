@@ -55,6 +55,11 @@ jobs:
         run: |
           /tmp/scheduleurm-release-venv/bin/python -m pip install pytest
           PYTHONPATH=. /tmp/scheduleurm-release-venv/bin/python -m pytest -q \
+            skill/tests/test_scheduler_migration_policy.py \
+            skill/tests/test_scheduler_migration_staging.py \
+            skill/tests/test_scheduler_migration_staging_runner.py \
+            skill/tests/test_scheduler_node_gates.py \
+            skill/tests/test_scheduler_slurm_lease_threads.py \
             skill/tests/test_scheduler_adopt_probe.py \
             skill/tests/test_scheduler_control_process.py \
             skill/tests/test_scheduler_process_snapshot.py \

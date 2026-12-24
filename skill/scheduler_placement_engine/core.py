@@ -600,6 +600,14 @@ def build_no_fit_reason(
         if not reported_reasons:
             reported_reasons = list(reasons[:4])
         diagnostic_highlights = (require, prefer)
+    elif require:
+        reported_reasons = [
+            reason for reason in reasons
+            if reason.startswith(f"{require}=")
+        ]
+        if not reported_reasons:
+            reported_reasons = list(reasons[:4])
+        diagnostic_highlights = (require, prefer)
     elif allowed_for_reason:
         reported_reasons = [
             reason for reason in reasons

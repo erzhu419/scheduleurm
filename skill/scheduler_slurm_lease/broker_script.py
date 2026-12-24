@@ -557,6 +557,11 @@ def _scan_leases(lease_root, user_jobs, now, prune_dead=False):
             "lease_phase_peer_mb": max([int(r.get("gpu_phase_peer_mb") or 0) for r in active_rows.values()] or [0]),
             "pending_vram_mb": sum(int(r.get("est_vram_mb") or 0)
                                    for k, r in active_rows.items() if k not in hb_tasks),
+            "pending_user_threads": sum(
+                max(0, int(r.get("launch_user_thread_reserve") or 0))
+                for k, r in active_rows.items()
+                if (now - float(r.get("reserved_at") or 0.0)) <= 60.0
+            ),
             "slots_total": slots_total,
             "slots_used": used_slots,
             "slots_free": free_slots,
@@ -986,8 +991,65 @@ def _reserve_task_in_lease(lease_dir, task_key, req, task_slots, now):
         "est_vram_mb": int(req.get("est_vram_mb") or 0),
         "gpu_phase_group": str(req.get("gpu_phase_group") or ""),
         "gpu_phase_peer_mb": int(req.get("gpu_phase_peer_mb") or 0),
+        "launch_user_thread_reserve": max(0, int(req.get("launch_user_thread_reserve") or 0)),
     }
     _atomic_write_json(tpath, reservations)
+
+
+def _host_thread_pressure_error(node, node_leases, req):
+    """Recheck host user thread headroom under the broker lock for CPU and GPU launches."""
+    minimum = max(0, int(req.get("min_free_user_threads") or 0))
+    ceiling = float(req.get("max_user_thread_fraction") or 0.0)
+    if minimum <= 0 and ceiling <= 0.0:
+        return ""
+    freshest_ts = 0.0
+    freshest_host = None
+    pending_threads = 0
+    has_healthy = False
+    for lease in node_leases:
+        pending_threads += max(0, int(lease.get("pending_user_threads") or 0))
+        if lease.get("healthy"):
+            has_healthy = True
+            hb = lease.get("heartbeat") or {}
+            ts = float(hb.get("ts") or 0.0)
+            if ts > freshest_ts and isinstance(hb.get("host"), dict):
+                freshest_ts = ts
+                freshest_host = hb["host"]
+    req_reserve = max(0, int(req.get("launch_user_thread_reserve") or 0))
+    used = (freshest_host or {}).get("user_threads")
+    limit = (freshest_host or {}).get("user_thread_limit")
+    if used is None or limit is None:
+        if has_healthy and freshest_host is not None and limit is not None and int(limit) > 0:
+            return (
+                "slurm_lease_capacity: user thread telemetry unavailable on %s "
+                "(limit=%d)" % (node, int(limit))
+            )
+        default_limit = max(0, int(req.get("default_user_thread_limit") or 0))
+        if default_limit > 0 and (pending_threads > 0 or req_reserve > 0):
+            projected = pending_threads + req_reserve
+            if (minimum > 0 and default_limit - projected < minimum) or (
+                ceiling > 0.0 and projected >= ceiling * default_limit
+            ):
+                return (
+                    "slurm_lease_capacity: cold-wave user thread budget on %s "
+                    "(pending=%d+%d/%d, reserve=%d)"
+                    % (node, pending_threads, req_reserve, default_limit, minimum)
+                )
+        return ""
+    used = int(used)
+    limit = int(limit)
+    if limit <= 0:
+        return ""
+    effective_used = used + pending_threads
+    if (minimum > 0 and limit - effective_used < minimum) or (
+        ceiling > 0.0 and effective_used >= ceiling * limit
+    ):
+        return (
+            "slurm_lease_capacity: user thread pressure on %s "
+            "(used=%d+pending=%d/%d, reserve=%d)"
+            % (node, used, pending_threads, limit, minimum)
+        )
+    return ""
 
 
 ''' + Path(__file__).with_name("phase_budget.py").read_text(encoding="utf-8") + r'''
@@ -1126,6 +1188,16 @@ def cmd_launch(args):
                     print(json.dumps({"ok": False, "error":
                         "slurm_lease_capacity: need %d workers on %s (physical_free=%d, alloc=%d, load=%.1f)" %
                         (task_slots, node, remaining, committed, host_loadavg)}))
+                    return
+
+            if chosen is None:
+                node_active_for_threads = [
+                    l for l in leases
+                    if l["node"] == node and (l["healthy"] or l["starting"])
+                ]
+                thread_err = _host_thread_pressure_error(node, node_active_for_threads, req)
+                if thread_err:
+                    print(json.dumps({"ok": False, "error": thread_err}))
                     return
 
             if chosen is None and need_gpus == 0:

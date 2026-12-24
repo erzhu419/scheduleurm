@@ -176,24 +176,27 @@ def build_dispatch_runtime_exports(namespace: dict[str, Any]) -> dict[str, Any]:
                 node_state.get("free_ram_mb", 0) - task.get("ram_mb", _ns(namespace, "DEFAULT_RAM_MB")),
             )
             node_state["running_count"] = node_state.get("running_count", 0) + 1
-            if int(task.get("est_vram_mb") or 0) > 0:
-                thread_reserve = max(0, int(
-                    node_info.get("gpu_launch_user_thread_reserve") or 0))
-            elif _ns(namespace, "_task_is_thread_heavy_jax_cpu_impl")(task):
-                thread_reserve = max(0, int(
-                    node_info.get("jax_cpu_launch_user_thread_reserve") or 0))
-            else:
-                thread_reserve = 0
+            from scheduler_node.gates import task_user_thread_policy
+            _min_thr, _max_frac, thread_reserve = task_user_thread_policy(task, node_info)
             if thread_reserve:
                 if node_state.get("user_threads") is not None:
                     node_state["user_threads"] = (
                         int(node_state.get("user_threads") or 0) + thread_reserve)
-                if node_state.get("free_user_threads") is not None:
-                    node_state["free_user_threads"] = max(
-                        0,
-                        int(node_state.get("free_user_threads") or 0)
-                        - thread_reserve,
-                    )
+                elif (node_state.get("slurm_lease_active")
+                      and int(node_info.get("default_user_thread_limit") or 0) > 0):
+                    default_limit = int(node_info["default_user_thread_limit"])
+                    node_state["user_threads"] = thread_reserve
+                    node_state.setdefault("user_thread_limit", default_limit)
+                    node_state["free_user_threads"] = max(0, default_limit - thread_reserve)
+                if node_state.get("free_user_threads") is not None and node_state.get("user_threads") is not None:
+                    limit_val = int(node_state.get("user_thread_limit") or node_info.get("default_user_thread_limit") or 0)
+                    if limit_val > 0:
+                        node_state["free_user_threads"] = max(0, limit_val - int(node_state["user_threads"]))
+                    else:
+                        node_state["free_user_threads"] = max(
+                            0,
+                            int(node_state.get("free_user_threads") or 0) - thread_reserve,
+                        )
             if task.get("gpu_idx") is None:
                 continue
             for gpu in node_state["gpus"]:

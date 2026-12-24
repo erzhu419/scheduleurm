@@ -293,6 +293,72 @@ def _read_exit_status(status_path, expected_token):
         return None
 
 
+def _count_user_threads_proc(uid):
+    """Count total LWPs owned by uid via /proc without forking a subprocess."""
+    total = 0
+    seen = False
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return None
+    for name in entries:
+        if not name.isdigit():
+            continue
+        path = "/proc/%s/status" % name
+        try:
+            st = os.stat(path)
+            if st.st_uid != uid:
+                continue
+            with open(path, "r") as handle:
+                for line in handle:
+                    if line.startswith("Threads:"):
+                        total += int(line.split()[1])
+                        seen = True
+                        break
+        except (OSError, ValueError, IndexError):
+            continue
+    return total if seen else None
+
+
+def _proc_tree_fallback():
+    """Zero-fork /proc fallback for _ps_tree_snapshot when RLIMIT_NPROC blocks ps."""
+    children = {}
+    rss_kb = {}
+    pcpu = {}
+    stat_map = {}
+    pgid_map = {}
+    page_kb = max(1, os.sysconf("SC_PAGE_SIZE") // 1024) if hasattr(os, "sysconf") else 4
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return children, rss_kb, pcpu, stat_map, pgid_map
+    for name in entries:
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        try:
+            with open("/proc/%s/stat" % name, "r") as handle:
+                raw = handle.read()
+            rparen = raw.rfind(")")
+            if rparen < 0:
+                continue
+            rest = raw[rparen + 2:].split()
+            if len(rest) < 22:
+                continue
+            st = rest[0]
+            ppid = int(rest[1])
+            pgid = int(rest[2])
+            rss_pages = int(rest[21])
+        except (OSError, ValueError, IndexError):
+            continue
+        children.setdefault(ppid, []).append(pid)
+        rss_kb[pid] = max(0, rss_pages) * page_kb
+        pcpu[pid] = 0.0
+        stat_map[pid] = st
+        pgid_map[pid] = pgid
+    return children, rss_kb, pcpu, stat_map, pgid_map
+
+
 def _host_metrics():
     free_ram = 0
     total_ram = 0
@@ -317,18 +383,20 @@ def _host_metrics():
             cores = sum(1 for line in handle if line.startswith("processor\t:") or line.startswith("processor :"))
     except Exception:
         cores = os.cpu_count() or 0
-    user_threads = None
+    # Prefer zero-fork /proc scan so thread telemetry stays alive even at RLIMIT_NPROC.
+    user_threads = _count_user_threads_proc(os.getuid())
+    if user_threads is None:
+        try:
+            out = subprocess.check_output(
+                ["ps", "-u", str(os.getuid()), "-o", "nlwp="],
+                stderr=subprocess.DEVNULL,
+                timeout=3,
+            ).decode("utf-8", "replace")
+            # Default ps name columns truncate long login names.
+            user_threads = sum(int(line) for line in out.splitlines() if line.strip())
+        except Exception:
+            pass
     user_thread_limit = None
-    try:
-        out = subprocess.check_output(
-            ["ps", "-u", str(os.getuid()), "-o", "nlwp="],
-            stderr=subprocess.DEVNULL,
-            timeout=3,
-        ).decode("utf-8", "replace")
-        # Default ps name columns truncate long login names.
-        user_threads = sum(int(line) for line in out.splitlines() if line.strip())
-    except Exception:
-        pass
     try:
         import resource
         soft_lim, _ = resource.getrlimit(resource.RLIMIT_NPROC)
@@ -360,7 +428,7 @@ def _ps_tree_snapshot():
             timeout=4,
         ).decode("utf-8", "replace")
     except Exception:
-        return children, rss_kb, pcpu, stat_map, pgid_map
+        return _proc_tree_fallback()
     for line in out.splitlines():
         parts = line.split()
         if len(parts) < 6:

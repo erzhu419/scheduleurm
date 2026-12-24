@@ -648,3 +648,43 @@ def test_slurm_lease_load_balance_prefers_total_free_cpu_across_multiple_warm_le
 
     assert sch.pick_placement(_cpu_task(cpu_cores=4), nodes) == ("node005", None)
     assert sch.pick_placement(_cpu_task(cpu_cores=32), nodes) == ("node004", None)
+
+
+def test_require_node_no_fit_reason_leads_with_required_node_cause(sch, monkeypatch):
+    configs = {
+        "win01": {"os": "windows", "cpu_cores": 128, "max_vram_per_task": 0},
+        "node001": {"cpu_cores": 96, "max_vram_per_task": 0},
+        "node002": {"cpu_cores": 96, "max_vram_per_task": 0},
+        "node003": {"cpu_cores": 96, "max_vram_per_task": 0},
+        "gpu-c": {"host": "gpu-c", "cpu_cores": 8, "max_vram_per_task": None},
+    }
+    monkeypatch.setattr(sch, "NODES", configs)
+    nodes = [
+        _cpu_node("win01", 128),
+        _cpu_node("node001", 96),
+        _cpu_node("node002", 96),
+        _cpu_node("node003", 96),
+        _gpu_node("gpu-c", total_cpu=8, free_cpu=4, gpus=[
+            {"idx": 0, "used_mb": 6500, "free_mb": 1500, "total_mb": 8192, "util_pct": 50, "running_task_count": 1},
+        ]),
+    ]
+    task = _cpu_task(cpu_cores=2, est_vram_mb=3500, require_node="gpu-c")
+    reason = sch._build_no_fit_reason(task, nodes)
+    assert "gpu-c=" in reason
+    assert "free<est+margin" in reason
+    assert "require!=gpu-c" not in reason
+
+
+def test_apply_node_cmd_rewrites_preserves_superpath(sch, monkeypatch):
+    monkeypatch.setattr(sch, "NODES", {
+        "gpu-b": {
+            "cmd_rewrites": [
+                ("/data/sim", "/mnt/data/sim"),
+                ("/home/user/sim", "/mnt/data/sim"),
+            ]
+        }
+    })
+    cmd = "python3 /mnt/data/sim/run.py --cfg /data/sim/cfg.json"
+    rewritten = sch._apply_node_cmd_rewrites("gpu-b", cmd)
+    assert rewritten == "python3 /mnt/data/sim/run.py --cfg /mnt/data/sim/cfg.json"
+    assert "/mnt/mnt/" not in rewritten

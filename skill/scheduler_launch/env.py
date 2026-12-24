@@ -66,7 +66,12 @@ def apply_node_cmd_rewrites(
     for old, new in (node_configs.get(node, {}).get("cmd_rewrites") or []):
         old = str(old or "")
         new = str(new or "")
-        if old and new and old in cmd:
+        if not (old and new and old in cmd):
+            continue
+        if old.startswith("/"):
+            # Avoid corrupting super-paths such as /mnt/data/... when rewriting /data/...
+            cmd = re.sub(r"(?<![A-Za-z0-9_./-])" + re.escape(old), lambda _m: new, cmd)
+        else:
             cmd = cmd.replace(old, new)
     return cmd
 

@@ -185,6 +185,7 @@ def build_migration_runtime_exports(namespace: dict[str, Any]) -> dict[str, Any]
                 staged_tasks=_ns(namespace, "_STAGED_TASKS"),
                 staged_tasks_max=_ns(namespace, "_STAGED_TASKS_MAX"),
                 now=time_mod.time,
+                mark_task_staged=namespace.get("_mark_migration_task_staged"),
             ),
         )
 

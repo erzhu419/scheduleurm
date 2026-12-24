@@ -546,6 +546,11 @@ python ~/.claude/skills/scheduler/scheduler.py history --set 'RE-SAC/b2/ns_tqc_H
 ```
 Use when one bad run got recorded as the peak (e.g. crash-spike before OOM kill, runaway leak). Drop is preferred over set — let the next clean run establish a real peak.
 
+## Auto-migration & Node Targeting (`preferred_node` + `allowed_nodes` vs `require_node`)
+
+- **Prefer `--preferred-node X --allowed-node X --allowed-node Y ...`** (or MCP `preferred_node` + `allowed_nodes`) whenever a task can run across a pool of servers. When `X` is busy and another allowed node has an idle GPU/CPU slot or much lower ETA load, the scheduler spills or automatically migrates the queued task (staging `cwd`, `ckpt_dir`, and verifying target Python/entry scripts, including `remote→remote` via control-host spool and zero-copy shared NFS) to the idle node.
+- **Use `--require-node X` ONLY as a hard lock** when a job strictly cannot run anywhere else (for example, a node-local dataset or an output shard that a downstream script reads only from `X`). `require_node` intentionally disables both spillover and automatic migration.
+
 ## Hard constraints (don't violate)
 
 - **NEVER ask "want X-way concurrency?"** — decide based on `status` + heuristics. Ask only if genuinely ambiguous.
